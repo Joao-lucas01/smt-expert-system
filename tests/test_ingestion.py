@@ -228,3 +228,43 @@ class TestIngestInspectionDatasets:
         assert result.report.inspected_date is None
         assert any("Pad_No" in w for w in result.report.warnings)
         assert any("Judgment" in w for w in result.report.warnings)
+
+
+class TestAutomaticDateAndShift:
+    def test_date_comes_from_inspection_time_not_today(self, saki_spi, kohyoung_aoi):
+        report = ingest_inspection_datasets(saki_spi, kohyoung_aoi).report
+        assert str(report.inspected_date) == "2026-11-30"
+
+    @pytest.mark.parametrize("spi_name, aoi_name, expected", [
+        ("SPI_JOB-A_T1.csv", "aoi.csv", "T1"),
+        ("spi.csv", "AOI-t2-20261130.csv", "T2"),
+        ("relatorio_T3_spi.csv", "aoi.csv", "T3"),
+        ("spi_T4.csv", "aoi.csv", None),
+        ("SPIT1.csv", "aoi.csv", None),
+    ])
+    def test_shift_from_filename(self, spi_name, aoi_name, expected):
+        result = ingest_inspection_datasets(
+            StringIO(SAKI_SPI_CSV), StringIO(KOHYOUNG_AOI_CSV), spi_name, aoi_name
+        )
+        assert result.report.shift == expected
+
+    def test_shift_from_column_wins_over_filename(self):
+        spi = "Panel_Barcode,RefDes,Volume_Percent,Turno,Inspection_Time\nP1,R1,100,2,2026-12-01 07:00:00\n"
+        aoi = "Panel_Barcode,RefDes,Defect_Type\nP1,R1,Bridge\n"
+        result = ingest_inspection_datasets(StringIO(spi), StringIO(aoi), "spi_T1.csv", "aoi.csv")
+        assert result.report.shift == "T2"
+        assert str(result.report.inspected_date) == "2026-12-01"
+
+    def test_detected_shift_is_persisted_when_not_overridden(self):
+        from sqlalchemy import select
+
+        from database.connection import session_scope
+        from database.models import InspectionBatch
+        from services import batch_service
+
+        batch_service.import_inspection_batch(
+            StringIO(SAKI_SPI_CSV), StringIO(KOHYOUNG_AOI_CSV), imported_by="ana",
+            spi_filename="spi_T2.csv", aoi_filename="aoi_T2.csv",
+        )
+        with session_scope() as session:
+            assert session.scalar(select(InspectionBatch)).shift == "T2"

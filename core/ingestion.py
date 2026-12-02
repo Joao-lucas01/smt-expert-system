@@ -46,6 +46,7 @@ SPI_COLUMN_SYNONYMS: Mapping[str, tuple[str, ...]] = {
     "Line_Name": ("Line_Name", "Line"),
     "Inspection_Time": ("Inspection_Time", "Inspection_DateTime", "Inspected_At", "DateTime", "Date_Time", "Timestamp"),
     "Lane": ("Lane",),
+    "Work_Shift": ("Work_Shift", "Turno", "Shift_Name", "Shift_Code", "Shift_No"),
 }
 
 AOI_COLUMN_SYNONYMS: Mapping[str, tuple[str, ...]] = {
@@ -60,6 +61,7 @@ AOI_COLUMN_SYNONYMS: Mapping[str, tuple[str, ...]] = {
     "Inspection_Time": ("Inspection_Time", "Inspection_DateTime", "Inspected_At", "DateTime", "Date_Time", "Timestamp"),
     "Job_Name": ("Job_Name", "Job", "Program_Name", "Model_Name"),
     "Line_Name": ("Line_Name", "Line"),
+    "Work_Shift": ("Work_Shift", "Turno", "Shift_Name", "Shift_Code", "Shift_No"),
 }
 
 RECIPE_COLUMN_SYNONYMS: Mapping[str, tuple[str, ...]] = {
@@ -71,9 +73,9 @@ RECIPE_COLUMN_SYNONYMS: Mapping[str, tuple[str, ...]] = {
     "Use_Polarity": ("Use_Polarity", "Use Polarity", "Polarity"),
 }
 
-_SPI_TEXT_COLUMNS = ("Panel_Barcode", "RefDes", "Pad_No", "Job_Name", "Line_Name", "Lane")
+_SPI_TEXT_COLUMNS = ("Panel_Barcode", "RefDes", "Pad_No", "Job_Name", "Line_Name", "Lane", "Work_Shift")
 _SPI_NUMERIC_COLUMNS = ("Volume_Percent", "Area_Pct", "Height_um", "Offset_X_um", "Offset_Y_um")
-_AOI_TEXT_COLUMNS = ("Panel_Barcode", "RefDes", "Part_Name", "Package_Type", "Defect_Type", "Job_Name", "Line_Name")
+_AOI_TEXT_COLUMNS = ("Panel_Barcode", "RefDes", "Part_Name", "Package_Type", "Defect_Type", "Job_Name", "Line_Name", "Work_Shift")
 _AOI_NUMERIC_COLUMNS = ("Shift_X_um", "Shift_Y_um")
 
 _FALSE_CALL_LABELS = frozenset({"falsecall", "false", "fc", "falsochamado", "falsoalarme", "falsealarm", "pseudo"})
@@ -226,6 +228,27 @@ def _prepare(
         if column in df.columns:
             df[column] = _neutralize_formula_injection(df[column])
     return df, dropped
+
+
+_SHIFT_IN_FILENAME = re.compile(r"(?<![A-Za-z0-9])T([123])(?![A-Za-z0-9])", re.IGNORECASE)
+_SHIFT_VALUE = re.compile(r"^\s*(?:T|TURNO|SHIFT)?\s*0*([123])\s*$", re.IGNORECASE)
+
+
+def normalize_shift(value: object) -> Optional[str]:
+    """'T1', 't2', 'Turno 3', '1' -> 'T1' | 'T2' | 'T3'; demais valores -> None."""
+    match = _SHIFT_VALUE.match(str(value)) if value is not None else None
+    return f"T{match.group(1)}" if match else None
+
+
+def detect_shift_from_filename(*names: Optional[str]) -> Optional[str]:
+    """Extrai o turno de nomes como 'SPI_JOB_T1.csv' ou 'aoi-t2-20261130.xlsx'."""
+    for name in names:
+        stem = Path(name).stem if name else ""
+        # '_' conta como separador (o lookbehind/lookahead de \w o trataria como letra).
+        match = _SHIFT_IN_FILENAME.search(stem.replace("_", " "))
+        if match:
+            return f"T{match.group(1)}"
+    return None
 
 
 def _most_frequent(*series: Optional[pd.Series]) -> Optional[str]:
@@ -464,13 +487,18 @@ def ingest_inspection_datasets(
     if nan_volumes:
         warnings.append(f"{nan_volumes} medição(ões) SPI com volume não numérico.")
 
-    times = [df["Inspection_Time"] for df in (aoi_all, spi_raw) if "Inspection_Time" in df.columns]
-    first_time = pd.concat(times).dropna().min() if times else pd.NaT
-    if pd.isna(first_time):
+    times = [df["Inspection_Time"] for df in (spi_raw, aoi_all) if "Inspection_Time" in df.columns]
+    valid_times = pd.concat(times).dropna() if times else pd.Series(dtype="datetime64[ns]")
+    if valid_times.empty:
         warnings.append("Sem Inspection_Time nos relatórios: data do lote deverá ser informada.")
         inspected_date = None
     else:
-        inspected_date = pd.Timestamp(first_time).date()
+        # Dia mais frequente (empate: o mais antigo): robusto a registros fora de turno.
+        inspected_date = pd.to_datetime(valid_times).dt.date.value_counts().sort_index().idxmax()
+
+    shift = normalize_shift(_most_frequent(aoi_all.get("Work_Shift"), spi_raw.get("Work_Shift")))
+    if shift is None:
+        shift = detect_shift_from_filename(spi_filename, aoi_filename, _source_name(spi_source), _source_name(aoi_source))
 
     boards = pd.concat([spi_raw["Panel_Barcode"], aoi_all["Panel_Barcode"]], ignore_index=True)
     report = ETLReport(
@@ -489,6 +517,7 @@ def ingest_inspection_datasets(
         job_name=_most_frequent(aoi_all.get("Job_Name"), spi_raw.get("Job_Name")),
         line_name=_most_frequent(aoi_all.get("Line_Name"), spi_raw.get("Line_Name")),
         inspected_date=inspected_date,
+        shift=shift,
         warnings=tuple(warnings),
     )
     return IngestionResult(

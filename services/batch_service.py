@@ -160,7 +160,7 @@ def persist_batch(
         "batch_code": batch_code,
         "job_name": preview.job_name,
         "line_name": line_name or report.line_name,
-        "shift": shift,
+        "shift": shift or report.shift,
         "inspected_date": batch_date,
         "imported_by": imported_by,
         "spi_filename": preview.ingestion.spi_filename,

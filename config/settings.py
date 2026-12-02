@@ -84,7 +84,23 @@ MIN_HEIGHT_UM: float = 80.0               # Altura mínima de depósito de pasta
 DEFAULT_PARAM_KEY: str = "default"
 
 # Configurações do modelo de linguagem (Gemini)
-DEFAULT_GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+DEFAULT_GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+
+
+def build_model_cascade(primary: str, fallbacks_raw: str) -> tuple[str, ...]:
+    """Modelo principal seguido dos fallbacks, sem duplicatas e preservando a ordem."""
+    cascade: list[str] = []
+    for name in (primary, *fallbacks_raw.split(",")):
+        name = name.strip()
+        if name and name not in cascade:
+            cascade.append(name)
+    return tuple(cascade)
+
+
+GEMINI_FALLBACK_MODELS: tuple[str, ...] = build_model_cascade(
+    DEFAULT_GEMINI_MODEL,
+    os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-3.8-flash"),
+)
 GEMINI_TEMPERATURE: float = 0.1
 GEMINI_API_KEY: str = get_secret("GEMINI_API_KEY")
 

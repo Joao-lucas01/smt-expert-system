@@ -73,52 +73,55 @@ _CUSTOM_CSS = """
 <style>
 /* ---------- Área de trabalho: densidade e tipografia ---------- */
 .block-container, [data-testid="stMainBlockContainer"] {
-    padding-top: 1.1rem; padding-bottom: 1.5rem;
-    padding-left: 1.5rem; padding-right: 1.5rem; max-width: 100%;
+    max-width: 1320px !important; margin: 0 auto;
+    padding: 1.5rem 2.25rem 2.25rem 2.25rem;
 }
-[data-testid="stMain"] p, [data-testid="stMain"] li { font-size: 14.5px; color: #1F2937; }
+[data-testid="stMain"] p, [data-testid="stMain"] li { font-size: 15.5px; color: #1F2937; }
 [data-testid="stMain"] [data-testid="stWidgetLabel"] p {
-    font-size: 13.5px; font-weight: 600; color: #374151;
+    font-size: 14.5px; font-weight: 600; color: #374151;
 }
-[data-testid="stMain"] [data-testid="stCaptionContainer"] p { font-size: 13px; color: #4B5563; }
+[data-testid="stMain"] input, [data-testid="stMain"] textarea,
+[data-testid="stMain"] [data-baseweb="select"] div { font-size: 15px; }
+[data-testid="stMain"] [data-testid="stCaptionContainer"] p { font-size: 14px; color: #4B5563; }
 [data-testid="stMain"] h1, [data-testid="stMain"] h2, [data-testid="stMain"] h3 {
     color: #111827; letter-spacing: -0.01em; padding-top: 0.15rem; padding-bottom: 0.35rem;
 }
-[data-testid="stMain"] [data-testid="stVerticalBlock"] { gap: 0.75rem; }
+[data-testid="stMain"] [data-testid="stVerticalBlock"] { gap: 1rem; }
 header[data-testid="stHeader"] { background: transparent; height: 2.25rem; }
 
 /* ---------- Cabeçalho de módulo ---------- */
 .smt-page-head { display: flex; align-items: baseline; gap: 0.75rem; margin: 0 0 0.15rem 0; }
-.smt-page-title { font-size: 1.35rem; font-weight: 700; color: #111827; }
-.smt-page-sub { font-size: 13.5px; color: #4B5563; }
-.smt-section { font-size: 14.5px; font-weight: 700; color: #111827; margin: 0 0 0.1rem 0; }
-.smt-section-sub { font-size: 12.5px; color: #6B7280; font-weight: 500; margin-left: 0.35rem; }
+.smt-page-title { font-size: 25px; line-height: 1.25; font-weight: 700; color: #111827; }
+.smt-page-sub { font-size: 15px; color: #4B5563; }
+.smt-section { font-size: 19px; font-weight: 600; color: #111827; margin: 0 0 0.35rem 0; }
+.smt-section-sub { font-size: 14px; color: #6B7280; font-weight: 500; margin-left: 0.35rem; }
 
 /* ---------- Cards (containers com key "card_*") ---------- */
 [class*="st-key-card_"] {
     background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px;
-    padding: 0.8rem 0.95rem 0.85rem 0.95rem;
+    padding: 1.05rem 1.2rem 1.1rem 1.2rem;
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 [class*="st-key-filterbar"] {
     background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px;
-    padding: 0.55rem 0.85rem 0.35rem 0.85rem;
+    padding: 0.75rem 1rem 0.5rem 1rem;
 }
 
 /* ---------- KPIs (st.metric) ---------- */
 [data-testid="stMain"] [data-testid="stMetric"] {
     background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px;
-    padding: 0.7rem 0.95rem; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    padding: 0.9rem 1.1rem; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
-[data-testid="stMetricLabel"] p { font-size: 13px !important; font-weight: 600; color: #374151 !important; }
-[data-testid="stMetricValue"] { font-size: 27px !important; font-weight: 700; color: #111827; }
-[data-testid="stMetricDelta"] { font-size: 12.5px; }
+[data-testid="stMetricLabel"] p { font-size: 14.5px !important; font-weight: 600; color: #374151 !important; }
+[data-testid="stMetricValue"] { font-size: 29px !important; font-weight: 700; color: #111827; }
+[data-testid="stMetricDelta"] { font-size: 13.5px; }
 
 /* ---------- Tabelas ---------- */
-[data-testid="stDataFrame"] { border: 1px solid #E2E8F0; border-radius: 6px; }
+[data-testid="stDataFrame"] { border: 1px solid #E2E8F0; border-radius: 6px; font-size: 14.5px; }
+[data-testid="stDataFrame"] * { font-size: 14.5px; }
 
 /* ---------- Abas internas compactas ---------- */
-[data-testid="stMain"] button[data-baseweb="tab"] p { font-size: 14px; font-weight: 600; }
+[data-testid="stMain"] button[data-baseweb="tab"] p { font-size: 15px; font-weight: 600; }
 [data-testid="stMain"] [data-baseweb="tab-list"] { gap: 1.25rem; }
 
 /* ---------- Badges tipográficos ---------- */
@@ -140,7 +143,7 @@ section[data-testid="stSidebar"] { border-right: 1px solid #1F2937; }
 section[data-testid="stSidebar"] [data-testid="stSidebarContent"] { padding-top: 0.2rem; }
 section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding: 0.6rem 0.9rem 1rem 0.9rem; }
 section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.45rem; }
-section[data-testid="stSidebar"] p { font-size: 13.5px; color: #E5E7EB; }
+section[data-testid="stSidebar"] p { font-size: 14.5px; color: #E5E7EB; }
 section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: #9CA3AF; font-size: 12.5px; }
 .smt-brand { font-size: 1.15rem; font-weight: 800; color: #F9FAFB; letter-spacing: 0.01em; line-height: 1.2; }
 .smt-brand-sub { font-size: 12px; font-weight: 600; color: #5EEAD4; letter-spacing: 0.12em; text-transform: uppercase; }
@@ -156,22 +159,63 @@ section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: #
     justify-content: flex-start; border: 1px solid transparent; background: transparent;
     color: #D1D5DB; font-weight: 600; padding: 0.45rem 0.7rem; min-height: 2.35rem;
 }
-.st-key-nav button p { font-size: 14px; color: inherit; }
+.st-key-nav button p { font-size: 15px; color: inherit; }
 .st-key-nav button:hover { background: #1F2937; color: #F9FAFB; border-color: #1F2937; }
 .st-key-nav button[kind="primary"], .st-key-nav button[data-testid="stBaseButton-primary"] {
     background: #0F766E; color: #FFFFFF; border-color: #0F766E;
 }
 .st-key-nav button > div { justify-content: flex-start; }
 
+/* ---------- Botões primários: texto branco legível sobre teal ---------- */
+button[kind="primary"], button[data-testid="baseButton-primary"], button[data-testid="stBaseButton-primary"],
+button[kind="primaryFormSubmit"], button[data-testid="stBaseButton-primaryFormSubmit"] {
+    background-color: #0F766E !important; border-color: #0F766E !important;
+    color: #FFFFFF !important; font-weight: 600 !important; font-size: 15px !important;
+}
+button[kind="primary"]:hover, button[data-testid="baseButton-primary"]:hover,
+button[data-testid="stBaseButton-primary"]:hover, button[kind="primaryFormSubmit"]:hover,
+button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
+    background-color: #0D645D !important; border-color: #0D645D !important; color: #FFFFFF !important;
+}
+button[kind="primary"] *, button[data-testid="baseButton-primary"] *, button[data-testid="stBaseButton-primary"] *,
+button[kind="primaryFormSubmit"] *, button[data-testid="stBaseButton-primaryFormSubmit"] *,
+button[kind="primary"] p, button[kind="primary"] span, button[kind="primary"] svg,
+button[data-testid="baseButton-primary"] p, button[data-testid="baseButton-primary"] span,
+button[data-testid="baseButton-primary"] svg {
+    color: #FFFFFF !important; fill: #FFFFFF !important; font-weight: 600 !important; font-size: 15px !important;
+}
+button[kind="primary"]:disabled, button[data-testid="stBaseButton-primary"]:disabled { opacity: 0.55; }
+
 /* Estado vazio */
 .smt-empty { border: 1px dashed #CBD5E1; background: #FFFFFF; border-radius: 8px; padding: 1.4rem 1.5rem; }
-.smt-empty-title { font-size: 15.5px; font-weight: 700; color: #111827; margin-bottom: 0.25rem; }
-.smt-empty-text { font-size: 14px; color: #4B5563; }
+.smt-empty-title { font-size: 17px; font-weight: 700; color: #111827; margin-bottom: 0.25rem; }
+.smt-empty-text { font-size: 15px; color: #4B5563; }
 
-/* Login */
-.smt-login-brand { font-size: 1.6rem; font-weight: 800; color: #111827; line-height: 1.15; }
-.smt-login-sub { font-size: 12.5px; font-weight: 700; color: #0F766E; letter-spacing: 0.14em; text-transform: uppercase; }
-.smt-login-text { font-size: 14px; color: #4B5563; margin-top: 0.35rem; }
+/* Login split-screen */
+.st-key-login_shell { max-width: 980px; margin: 0 auto; padding-top: 7vh; }
+.st-key-login_shell [data-testid="stHorizontalBlock"] { gap: 0; align-items: stretch; }
+.st-key-login_art {
+    background: linear-gradient(155deg, #111827 0%, #111827 55%, #0B3B37 100%);
+    border-radius: 14px 0 0 14px; padding: 2rem 2rem 1.75rem 2rem; height: 100%; min-height: 470px;
+}
+.st-key-login_art p, .st-key-login_art div { color: #E5E7EB; }
+.st-key-login_form {
+    background: #FFFFFF; border: 1px solid #E2E8F0; border-left: 0; border-radius: 0 14px 14px 0;
+    padding: 2.25rem 2rem 1.75rem 2rem; min-height: 470px;
+    box-shadow: 0 8px 30px rgba(15, 23, 42, 0.08);
+}
+.smt-login-tag { font-size: 13px; font-weight: 700; color: #5EEAD4; letter-spacing: 0.16em; text-transform: uppercase; }
+.smt-login-brand { font-size: 28px; font-weight: 800; color: #F9FAFB; line-height: 1.15; margin-bottom: 0.4rem; }
+.smt-login-art { margin: 0.6rem 0 0.9rem 0; }
+.smt-login-points { list-style: none; padding: 0; margin: 0; }
+.smt-login-points li { font-size: 14.5px; color: #D1D5DB; padding: 0.3rem 0 0.3rem 0.9rem;
+                       border-left: 2px solid #0F766E; margin-bottom: 0.4rem; }
+.smt-login-title { font-size: 24px; font-weight: 700; color: #111827; margin-bottom: 0.2rem; }
+.smt-login-text { font-size: 15px; color: #4B5563; margin-bottom: 1rem; }
+@media (max-width: 760px) {
+    .st-key-login_art { border-radius: 14px 14px 0 0; min-height: 0; }
+    .st-key-login_form { border-radius: 0 0 14px 14px; border-left: 1px solid #E2E8F0; min-height: 0; }
+}
 
 /* Mobile: sidebar não ultrapassa a largura útil */
 @media (max-width: 640px) {

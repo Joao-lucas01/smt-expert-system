@@ -3,7 +3,7 @@
 1. Painel Executivo          — consultas reais no PostgreSQL (history_service)
 2. Ingestão e Diagnóstico    — ETL + motor determinístico + gravação (batch_service)
 3. Assistente Técnico        — roteamento de manuais + Gemini (manual_router, llm_service)
-4. Parâmetros e Auditoria    — process_parameters, board_recipes, lotes e audit_logs
+4. Parâmetros e Auditoria    — limites do motor, lotes e trilha de auditoria
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from ui.components import (
     kpi_row,
     pareto_chart,
     prepare_audit_table,
-    severity_by_defect_chart,
+    severity_donut_chart,
     severity_totals_caption,
     short_machine,
     top_offenders_chart,
@@ -47,7 +47,7 @@ from ui.theme import SEVERITY_ORDER, badge, empty_state, page_header, render_htm
 WRITE_ROLES = {"admin", "operator"}
 GRID_WIDE = [1.25, 1]
 AUTO_DETECT = "Detecção Automática pela Pergunta"
-SHIFTS = ["", "A", "B", "C"]
+SHIFTS = ["", "T1", "T2", "T3"]
 
 
 def _role() -> str:
@@ -90,21 +90,22 @@ def _init_period(bounds: tuple[date, date]) -> None:
 def _filter_bar(bounds: tuple[date, date], options: dict[str, list[str]]) -> Optional[AnalyticsFilter]:
     _init_period(bounds)
     with st.container(key="filterbar"):
-        cols = st.columns([1, 1, 1.55, 1.05, 1.05, 1.25, 0.95], gap="small", vertical_alignment="bottom")
+        cols = st.columns([1, 1, 1.9, 1.35, 1.1, 0.95], gap="small", vertical_alignment="bottom")
         start = cols[0].date_input("Data Inicial", key="f_start", format="DD/MM/YYYY")
         end = cols[1].date_input("Data Final", key="f_end", format="DD/MM/YYYY")
         cols[2].segmented_control(
             "Atalhos", _PRESETS, key="f_preset", on_change=_apply_preset, args=(bounds,),
             help=f"Relativos à última data gravada ({bounds[1]:%d/%m/%Y}).",
         )
-        lines = cols[3].multiselect("Linha", options["line_name"], key="f_line", placeholder="Todas")
-        jobs = cols[4].multiselect("Placa (Job)", options["job_name"], key="f_job", placeholder="Todas")
-        machines = cols[5].multiselect(
+        machines = cols[3].multiselect(
             "Estação Culpada", options["culprit_machine"], key="f_machine", placeholder="Todas",
             format_func=short_machine,
         )
         severity_options = [s for s in SEVERITY_ORDER if s in options["severity"]] or list(SEVERITY_ORDER)
-        severities = cols[6].multiselect("Severidade", severity_options, key="f_sev", placeholder="Todas")
+        severities = cols[4].multiselect("Severidade", severity_options, key="f_sev", placeholder="Todas")
+        with cols[5].popover("Mais filtros", icon=":material/filter_list:", width="stretch"):
+            lines = st.multiselect("Linha", options["line_name"], key="f_line", placeholder="Todas")
+            jobs = st.multiselect("Placa (Job)", options["job_name"], key="f_job", placeholder="Todas")
 
     if not isinstance(start, date) or not isinstance(end, date):
         st.warning("Informe Data Inicial e Data Final.", icon=":material/warning:")
@@ -158,14 +159,14 @@ def render_executive_dashboard() -> None:
         ("Placas Inspecionadas", fmt_int(k.boards), f"{k.batches} lote(s) no período"),
         ("Defeitos Reais (NG)", fmt_int(k.real_defects), f"{k.defective_boards} placa(s) com defeito"),
         ("First Pass Yield (%)", fmt_float(k.first_pass_yield_pct, 2), "Placas sem defeito real / placas inspecionadas"),
-        ("NG PPM (Joint)", fmt_int(k.defect_ppm), f"Defeitos por milhão de oportunidades ({fmt_int(k.opportunities)} pads)"),
+        ("Defeitos (PPM)", fmt_int(k.defect_ppm), f"Defeitos por milhão de oportunidades ({fmt_int(k.opportunities)} pads)"),
         ("Falsos Chamados Filtrados", fmt_int(k.false_calls), f"{fmt_float(k.false_call_rate_pct, 1)}% das chamadas AOI"),
     ])
     if filters.has_record_filters:
         st.caption("KPIs de produção consideram período, linha e placa; estação e severidade filtram gráficos e tabela.")
 
     left, right = st.columns(GRID_WIDE, gap="small")
-    with left, chart_card("Tendência Temporal de Defeitos (NG) e Volume Médio SPI (%)",
+    with left, chart_card("Evolução Diária de Defeitos (NG) e Volume Médio SPI (%)",
                           "limites IPC-A-610 tracejados", key="trend"):
         trend_chart(report.daily_series, daily_spi_volume(report.spi_volume_by_batch), limits, key="dash_trend")
     with right, chart_card("Pareto 80/20 de Causas Raiz por Equipamento", key="pareto"):
@@ -174,8 +175,8 @@ def render_executive_dashboard() -> None:
     left, right = st.columns([1, 1], gap="small")
     with left, chart_card("Top Componentes Ofensores (RefDes)", "10 maiores do período", key="offenders"):
         top_offenders_chart(report.component_pareto, key="dash_offenders")
-    with right, chart_card("Distribuição por Severidade e Tipo de Defeito", key="severity"):
-        severity_by_defect_chart(cross, key="dash_severity")
+    with right, chart_card("Distribuição por Severidade", key="severity"):
+        severity_donut_chart(cross, key="dash_severity")
         severity_totals_caption(cross)
 
     _occurrences_table(report.detail_table, total=k.filtered_records)
@@ -211,7 +212,7 @@ def _files_signature(*files: Any) -> str:
 
 
 def _prefill_metadata(spi_file: Any, aoi_file: Any) -> None:
-    """Lê os arquivos uma vez por par e pré-preenche Linha, Job e Data."""
+    """Lê os arquivos uma vez por par e extrai Linha, Job, Data e Turno automaticamente."""
     signature = _files_signature(spi_file, aoi_file)
     if st.session_state.get("ing_signature") == signature:
         return
@@ -227,40 +228,39 @@ def _prefill_metadata(spi_file: Any, aoi_file: Any) -> None:
     report = sniff.report
     st.session_state["ing_line"] = report.line_name or ""
     st.session_state["ing_job"] = report.job_name or ""
-    st.session_state["ing_date"] = report.inspected_date or date.today()
+    # Data real do arquivo; None => sem timestamps (o usuário informa nos metadados opcionais).
+    st.session_state["ing_date"] = report.inspected_date
+    st.session_state["ing_shift"] = report.shift or ""
 
 
 def render_ingestion_view() -> None:
-    page_header("Ingestão e Diagnóstico", "ETL SPI x AOI, motor determinístico R00-R09/R99 e gravação do lote")
+    page_header("Ingestão e Diagnóstico", "ETL SPI x AOI, motor determinístico e gravação do lote")
     role = _role()
 
-    files_col, meta_col = st.columns([1.2, 1], gap="small")
-    with files_col, st.container(key="card_uploads"):
-        section_title("Relatórios de Inspeção", ".csv ou .xlsx")
-        spi_file = st.file_uploader("SPI — SAKI 3Si-LD2", type=["csv", "xlsx"], key="upload_spi")
-        aoi_file = st.file_uploader("AOI — Koh Young", type=["csv", "xlsx"], key="upload_aoi")
+    with st.container(key="card_uploads"):
+        section_title("Envie 1 par de arquivos por lote (1 relatório SPI + 1 relatório AOI)", ".csv ou .xlsx")
+        c_spi, c_aoi = st.columns([1, 1], gap="medium")
+        spi_file = c_spi.file_uploader("SPI — SAKI 3Si-LD2", type=["csv", "xlsx"], key="upload_spi")
+        aoi_file = c_aoi.file_uploader("AOI — Koh Young", type=["csv", "xlsx"], key="upload_aoi")
 
-    if spi_file and aoi_file:
-        _prefill_metadata(spi_file, aoi_file)
-    st.session_state.setdefault("ing_date", date.today())
-
-    with meta_col, st.container(key="card_metadata"):
-        section_title("Metadados do Lote", "pré-preenchidos a partir dos arquivos")
-        c1, c2 = st.columns(2, gap="small")
-        line = c1.text_input("Linha", key="ing_line", placeholder="Ex.: SMT-01")
-        job = c2.text_input("Placa / Job", key="ing_job", placeholder="Ex.: JOB-A")
-        c3, c4 = st.columns(2, gap="small")
-        shift = c3.selectbox("Turno", SHIFTS, key="ing_shift", format_func=lambda s: s or "Não informado")
-        inspected = c4.date_input("Data da Inspeção", key="ing_date", format="DD/MM/YYYY")
+        if spi_file and aoi_file:
+            _prefill_metadata(spi_file, aoi_file)
         if st.session_state.get("ing_sniff_error"):
             st.error(f"Arquivos inválidos: {st.session_state['ing_sniff_error']}", icon=":material/error:")
+
         run = st.button(
-            "Executar Prévia de Diagnóstico", type="primary", icon=":material/play_arrow:", width="stretch",
+            "Executar Prévia de Diagnóstico", type="primary", icon=":material/play_arrow:",
             disabled=not (spi_file and aoi_file),
         )
 
-    if role in WRITE_ROLES:
-        _render_recipe_import()
+        with st.expander("Ajustar metadados manualmente (opcional)", expanded=False):
+            c1, c2 = st.columns(2, gap="small")
+            line = c1.text_input("Linha", key="ing_line", placeholder="Ex.: SMT-01")
+            job = c2.text_input("Placa / Job", key="ing_job", placeholder="Ex.: JOB-A")
+            c3, c4 = st.columns(2, gap="small")
+            shift = c3.selectbox("Turno", SHIFTS, key="ing_shift", format_func=lambda s: s or "Automático / não informado")
+            inspected = c4.date_input("Data da Inspeção", key="ing_date", format="DD/MM/YYYY")
+            st.caption("Linha, job, data e turno são extraídos dos arquivos; preencha apenas para sobrescrever.")
 
     if run and spi_file and aoi_file:
         try:
@@ -281,25 +281,6 @@ def render_ingestion_view() -> None:
         return
 
     _render_preview(preview, role, line, shift, inspected if isinstance(inspected, date) else None)
-
-
-def _render_recipe_import() -> None:
-    with st.expander("Importar Receita / Cobertura AOI (.xlsx)", icon=":material/upload_file:"):
-        c1, c2 = st.columns([2.2, 1], vertical_alignment="bottom", gap="small")
-        recipe = c1.file_uploader("Receita Koh Young (.xlsx)", type=["xlsx"], key="upload_recipe")
-        clicked = c2.button("Sincronizar Receita", disabled=recipe is None, width="stretch", icon=":material/sync:")
-        if clicked and recipe is not None:
-            try:
-                result = batch_service.import_recipe(recipe, _username(), recipe.name)
-            except Exception as exc:
-                st.error(f"Falha ao importar a receita: {exc}", icon=":material/error:")
-            else:
-                total = result["inserted"] + result["updated"]
-                st.success(
-                    f"Job {result['job_name']}: {total} CRDs sincronizados em board_recipes "
-                    f"({result['inserted']} novos, {result['updated']} atualizados).",
-                    icon=":material/check_circle:",
-                )
 
 
 def _render_preview(
@@ -334,8 +315,8 @@ def _render_preview(
     left, right = st.columns(GRID_WIDE, gap="small")
     with left, chart_card("Pareto de Causas Raiz do Lote", key="lot_pareto"):
         pareto_chart(analysis.root_cause_pareto, key="lot_pareto_chart", label_map=SHORT_MACHINE_NAMES)
-    with right, chart_card("Severidade por Tipo de Defeito", key="lot_severity"):
-        severity_by_defect_chart(severity_cross, key="lot_severity_chart")
+    with right, chart_card("Distribuição por Severidade", key="lot_severity"):
+        severity_donut_chart(severity_cross, key="lot_severity_chart")
         severity_totals_caption(severity_cross)
 
     with st.container(key="card_lot_table"):
@@ -457,7 +438,13 @@ def _render_consultation(catalog: list[manual_router.ManualDescriptor]) -> None:
     if answer:
         with st.container(key="card_answer"):
             sources = ", ".join(answer["sources"])
-            st.caption(f"Fonte consultada: {sources} | {answer['routing']}")
+            served = answer.get("served_by")
+            pages = answer.get("pages") or []
+            page_note = f" | Páginas: {', '.join(str(n) for n in pages)}" if pages else ""
+            st.caption(f"Atendido por: {served} | Manual consultado: {sources}{page_note} | {answer['routing']}"
+                       if served else f"Manual consultado: {sources} | {answer['routing']}")
+            if answer.get("local"):
+                st.info(answer.get("notice", ""), icon=":material/info:")
             # Saída da IA renderizada como Markdown puro (sem HTML).
             st.markdown(answer["text"])
 
@@ -478,12 +465,19 @@ def _run_query(selected: list[manual_router.ManualDescriptor], question: str, ro
     try:
         with st.spinner("Consultando manuais técnicos..."):
             pdfs = [(m.filename, manual_router.load_manual_bytes(m)) for m in selected]
-            text = TechnicalManualAssistant(api_key=GEMINI_API_KEY).query_manual(pdfs, question)
-    except Exception as exc:
-        st.error(f"Erro na consulta: {exc}", icon=":material/error:")
+            result = TechnicalManualAssistant(api_key=GEMINI_API_KEY).ask(pdfs, question)
+    except ValueError as exc:
+        st.warning(str(exc), icon=":material/warning:")
+        return
+    except Exception:
+        # Falha inesperada (ex.: manual ilegível): mensagem limpa, sem detalhes técnicos da API.
+        st.error("Não foi possível concluir a consulta agora. Tente novamente em instantes.",
+                 icon=":material/error:")
         return
     st.session_state["assistant_answer"] = {
-        "text": text, "sources": [m.filename for m in selected], "routing": routing,
+        "text": result.text, "sources": [m.filename for m in selected], "routing": routing,
+        "served_by": result.served_by, "local": result.local_mode, "notice": result.notice,
+        "pages": list(result.pages),
     }
 
 
@@ -578,18 +572,15 @@ def rules_reference_table() -> pd.DataFrame:
 
 
 def render_parameters_view() -> None:
-    page_header("Parâmetros e Auditoria", "Limites de processo, receitas de placas e trilha de auditoria")
-    tab_rules, tab_recipes, tab_audit = st.tabs([
-        ":material/tune: Regras IPC-A-610",
-        ":material/developer_board: Receitas de Placas",
+    page_header("Parâmetros e Auditoria", "Limites do motor, lotes importados e trilha de auditoria")
+    tab_audit, tab_rules = st.tabs([
         ":material/history: Lotes e Auditoria",
+        ":material/tune: Limites do Motor",
     ])
-    with tab_rules:
-        _render_rules_tab()
-    with tab_recipes:
-        _render_recipes_tab()
     with tab_audit:
         _render_audit_tab()
+    with tab_rules:
+        _render_rules_tab()
 
 
 def _render_rules_tab() -> None:
@@ -600,21 +591,21 @@ def _render_rules_tab() -> None:
         _db_error(exc)
         return
 
-    left, right = st.columns([1, 1.6], gap="small")
-    with left, st.container(key="card_params"):
-        section_title("Limites de Processo", "process_parameters" if is_admin else "somente leitura")
+    with st.container(key="card_params"):
+        section_title("Limites de Processo", "" if is_admin else "somente leitura")
+        st.write("Calibre os limites aceitáveis de pasta de solda (SPI) e posicionamento (AOI) usados pelo "
+                 "motor na classificação automática de defeitos.")
         with st.form("params_form", border=False):
-            c1, c2 = st.columns(2, gap="small")
+            c1, c2, c3, c4 = st.columns(4, gap="small")
             min_vol = c1.number_input("Volume mínimo (%)", 0.0, 500.0, params["min_volume_pct"], 1.0,
                                       disabled=not is_admin)
             max_vol = c2.number_input("Volume máximo (%)", 0.0, 500.0, params["max_volume_pct"], 1.0,
                                       disabled=not is_admin)
-            c3, c4 = st.columns(2, gap="small")
             min_h = c3.number_input("Altura mínima (µm)", 0.0, 1000.0, params["min_height_um"], 1.0,
                                     disabled=not is_admin)
             max_off = c4.number_input("Deslocamento máximo (µm)", 0.0, 2000.0, params["max_offset_um"], 1.0,
                                       disabled=not is_admin)
-            saved = st.form_submit_button("Salvar Parâmetros", type="primary", width="stretch",
+            saved = st.form_submit_button("Salvar Parâmetros", type="primary",
                                           disabled=not is_admin, icon=":material/check_circle:")
         if saved and is_admin:
             try:
@@ -630,42 +621,9 @@ def _render_rules_tab() -> None:
         if not is_admin:
             st.caption("Edição restrita ao perfil administrador.")
 
-    with right, st.container(key="card_rules"):
-        section_title("Regras Determinísticas", "lista de decisão: a primeira regra verdadeira vence")
+    with st.expander("Consultar critérios de classificação do motor", expanded=False):
         st.dataframe(rules_reference_table(), hide_index=True, width="stretch", height=420,
                      column_config={"Condição": st.column_config.TextColumn(width="large")})
-
-
-def _render_recipes_tab() -> None:
-    try:
-        jobs = batch_service.list_recipe_jobs()
-    except Exception as exc:
-        _db_error(exc)
-        return
-    if not jobs:
-        empty_state("Nenhuma receita cadastrada",
-                    "Importe a receita/cobertura AOI (.xlsx) em Ingestão e Diagnóstico para popular board_recipes.")
-        return
-    with st.container(key="card_recipes"):
-        c1, c2, c3 = st.columns([1.2, 1.6, 2], gap="small", vertical_alignment="bottom")
-        job = c1.selectbox("Job Name", ["Todos", *jobs], key="recipe_job")
-        query = c2.text_input("Buscar CRD / Part Name", key="recipe_search", placeholder="Ex.: U1 ou 0402")
-        table = batch_service.get_recipes_table(None if job == "Todos" else job)
-        if query.strip():
-            needle = query.strip().lower()
-            mask = (table["crd"].astype(str).str.lower().str.contains(needle, regex=False)
-                    | table["part_name"].astype(str).str.lower().str.contains(needle, regex=False))
-            table = table[mask]
-        with c3:
-            render_html(f"{badge(f'{len(table)} CRDs', 'teal')} {badge(f'{len(jobs)} jobs', 'neutral')}")
-        st.dataframe(
-            table.drop(columns=["updated_at"]), hide_index=True, width="stretch", height=460,
-            column_config={
-                "job_name": "Job Name", "crd": "CRD", "part_name": "Part Name", "package_type": "Pacote",
-                "pad_count": st.column_config.NumberColumn("Pads", format="%d"),
-                "use_polarity": st.column_config.CheckboxColumn("Polaridade"),
-            },
-        )
 
 
 def _render_audit_tab() -> None:
@@ -678,10 +636,11 @@ def _render_audit_tab() -> None:
         return
 
     with st.container(key="card_batches"):
-        section_title("Lotes Persistidos", f"{len(batches)} lote(s) em inspection_batches")
+        section_title("Lotes Persistidos", f"{len(batches)} lote(s)")
         if batches.empty:
             st.caption("Nenhum lote gravado.")
         else:
+            batches = batches.assign(shift=batches["shift"].map(lambda v: "—" if pd.isna(v) or not str(v).strip() else v))
             st.dataframe(
                 batches.drop(columns=["batch_id"]), hide_index=True, width="stretch", height=300,
                 column_config={
@@ -689,7 +648,7 @@ def _render_audit_tab() -> None:
                     "line_name": "Linha", "job_name": "Job", "shift": "Turno", "total_boards": "Placas",
                     "total_real_defects": "NG", "false_calls_filtered": "Falsos Chamados",
                     "first_pass_yield_pct": st.column_config.NumberColumn("FPY (%)", format="%.2f"),
-                    "defect_ppm": st.column_config.NumberColumn("NG PPM", format="%.0f"),
+                    "defect_ppm": st.column_config.NumberColumn("Defeitos (PPM)", format="%.0f"),
                     "imported_by": "Importado por",
                     "imported_at": st.column_config.DatetimeColumn("Importado em", format="DD/MM/YYYY HH:mm"),
                     "spi_filename": "Arquivo SPI", "aoi_filename": "Arquivo AOI", "file_hash": "SHA-256",
@@ -699,7 +658,7 @@ def _render_audit_tab() -> None:
                 _render_batch_delete(batches)
 
     with st.container(key="card_audit"):
-        section_title("Eventos Recentes", "audit_logs (200 mais recentes)")
+        section_title("Eventos Recentes", "200 mais recentes")
         st.dataframe(
             audit, hide_index=True, width="stretch", height=300,
             column_config={

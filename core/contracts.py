@@ -36,6 +36,7 @@ class ETLReport:
     job_name: Optional[str] = None
     line_name: Optional[str] = None
     inspected_date: Optional[date] = None
+    shift: Optional[str] = None
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
     @property

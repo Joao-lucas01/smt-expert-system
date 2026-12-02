@@ -25,7 +25,6 @@ from ui.theme import (
     PLOTLY_CONFIG,
     PLOTLY_LAYOUT,
     PRIMARY,
-    SEVERITY_COLORS,
     SEVERITY_ORDER,
     SEVERITY_ROW_BG,
     SLATE,
@@ -123,21 +122,29 @@ def trend_chart(
         st.caption("Sem lotes no período.")
         return
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.09, row_heights=[0.56, 0.44])
-    dates = pd.to_datetime(daily["date"])
+    daily = daily.assign(_d=pd.to_datetime(daily["date"]).dt.normalize()).groupby("_d", as_index=False).agg(
+        real_defects=("real_defects", "sum")
+    ).sort_values("_d")
+    order = [d.strftime("%d/%m") for d in daily["_d"]]
+    dates = order
     fig.add_trace(
         go.Bar(
             x=dates, y=daily["real_defects"], name="Defeitos NG", marker_color=PRIMARY,
             marker_line_width=0,
-            hovertemplate="<b>%{x|%d/%m/%Y}</b><br>Defeitos NG: %{y}<extra></extra>",
+            hovertemplate="<b>%{x}</b><br>Defeitos NG: %{y}<extra></extra>",
         ),
         row=1, col=1,
     )
     if not spi_daily.empty:
+        spi_daily = spi_daily.assign(_d=pd.to_datetime(spi_daily["date"]).dt.normalize()).sort_values("_d")
+        spi_daily = spi_daily[spi_daily["_d"].isin(daily["_d"])]
+    if not spi_daily.empty:
         fig.add_trace(
             go.Scatter(
-                x=pd.to_datetime(spi_daily["date"]), y=spi_daily["spi_volume_mean"], name="Volume médio SPI",
+                x=[d.strftime("%d/%m") for d in spi_daily["_d"]], y=spi_daily["spi_volume_mean"],
+                name="Volume médio SPI",
                 mode="lines+markers", line=dict(color=SLATE, width=2), marker=dict(size=8, color=SLATE),
-                hovertemplate="<b>%{x|%d/%m/%Y}</b><br>Volume médio: %{y:.1f}%<extra></extra>",
+                hovertemplate="<b>%{x}</b><br>Volume médio: %{y:.1f}%<extra></extra>",
             ),
             row=2, col=1,
         )
@@ -157,11 +164,11 @@ def trend_chart(
         pad = max((max(volumes) - min(volumes)) * 0.12, 5.0)
         fig.update_yaxes(range=[max(min(volumes) - pad, 0), max(volumes) + pad], row=2, col=1)
     fig.update_layout(**PLOTLY_LAYOUT)
-    fig.update_layout(bargap=0.35 if len(daily) > 3 else 0.6)
+    fig.update_layout(bargap=0.35 if len(daily) > 4 else 0.55)
     _style_axes(fig)
     fig.update_yaxes(title_text="NG", row=1, col=1)
     fig.update_yaxes(title_text="Volume (%)", row=2, col=1)
-    fig.update_xaxes(tickformat="%d/%m", row=2, col=1)
+    fig.update_xaxes(type="category", categoryorder="array", categoryarray=order)
     _show(fig, key)
 
 
@@ -201,7 +208,8 @@ def pareto_chart(pareto: pd.DataFrame, key: str, label_map: Optional[Mapping[str
     _style_axes(fig)
     top = float(pareto["count"].max())
     fig.update_yaxes(title_text="Ocorrências", range=[0, top * 1.18], secondary_y=False)
-    fig.update_yaxes(title_text="% acumulado", range=[0, 105], ticksuffix="%", showgrid=False, secondary_y=True)
+    fig.update_yaxes(title_text="% acumulado", range=[0, 105], tickmode="linear", tick0=0, dtick=20,
+                     ticksuffix="%", showgrid=False, secondary_y=True)
     fig.update_xaxes(tickangle=0 if len(labels) <= 4 else -25)
     _show(fig, key)
 
@@ -233,40 +241,45 @@ def top_offenders_chart(pareto: pd.DataFrame, key: str, top_n: int = 10) -> None
 
 
 # --------------------------------------------------------------------------- #
-# Severidade × tipo de defeito (barras horizontais empilhadas)
+# Severidade (rosca)
 # --------------------------------------------------------------------------- #
-def severity_by_defect_chart(cross: pd.DataFrame, key: str, top_n: int = 8) -> None:
-    """`cross` com colunas row (tipo de defeito), col (severidade), count."""
+# Paleta acessível a daltonismo (Okabe-Ito): distinguível além do matiz por luminosidade.
+SEVERITY_DONUT_COLORS: dict[str, str] = {
+    "Crítica": "#D55E00",
+    "Alta": "#E69F00",
+    "Média": "#0072B2",
+    "Baixa": "#8C9BAB",
+}
+
+
+def severity_donut_chart(cross: pd.DataFrame, key: str) -> None:
+    """Rosca de distribuição por severidade; `cross` com colunas col (severidade) e count."""
     if cross.empty:
         st.caption("Sem defeitos no recorte selecionado.")
         return
-    pivot = cross.pivot_table(index="row", columns="col", values="count", aggfunc="sum", fill_value=0)
-    pivot = pivot.reindex(columns=[s for s in SEVERITY_ORDER if s in pivot.columns])
-    pivot["_total"] = pivot.sum(axis=1)
-    pivot = pivot.sort_values("_total", ascending=True).tail(top_n)
-    fig = go.Figure()
-    for severity in SEVERITY_ORDER:
-        if severity not in pivot.columns:
-            continue
-        fig.add_trace(
-            go.Bar(
-                x=pivot[severity], y=pivot.index.astype(str), orientation="h", name=severity,
-                marker=dict(color=SEVERITY_COLORS[severity], line=dict(color="#FFFFFF", width=2)),
-                hovertemplate="<b>%{y}</b><br>" + severity + ": %{x}<extra></extra>",
-            )
-        )
-    fig.add_trace(
-        go.Scatter(
-            x=pivot["_total"], y=pivot.index.astype(str), mode="text", text=pivot["_total"],
-            textposition="middle right", textfont=dict(color=TEXT, size=12), showlegend=False,
-            hoverinfo="skip",
+    totals = cross.groupby("col")["count"].sum()
+    labels = [s for s in SEVERITY_ORDER if totals.get(s, 0) > 0]
+    values = [int(totals[s]) for s in labels]
+    if not labels:
+        st.caption("Sem defeitos no recorte selecionado.")
+        return
+    fig = go.Figure(
+        go.Pie(
+            labels=labels, values=values, hole=0.62, sort=False, direction="clockwise",
+            marker=dict(colors=[SEVERITY_DONUT_COLORS[s] for s in labels], line=dict(color="#FFFFFF", width=3)),
+            textinfo="percent", textfont=dict(size=13, color="#FFFFFF"),
+            hovertemplate="<b>%{label}</b><br>Ocorrências: %{value}<br>%{percent}<extra></extra>",
         )
     )
     fig.update_layout(**PLOTLY_LAYOUT)
-    fig.update_layout(barmode="stack", bargap=0.3)
-    _style_axes(fig)
-    fig.update_xaxes(title_text="Ocorrências", range=[0, float(pivot["_total"].max()) * 1.15])
-    fig.update_yaxes(showgrid=False, tickfont=dict(size=12.5, color=TEXT))
+    fig.update_layout(
+        showlegend=True,
+        legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.0, font=dict(size=14, color=TEXT)),
+        annotations=[dict(
+            text=f"<b>{fmt_int(sum(values))}</b><br><span style='font-size:13px'>defeitos</span>",
+            x=0.5, y=0.5, showarrow=False, font=dict(size=26, color=TEXT),
+        )],
+    )
     _show(fig, key)
 
 
@@ -368,7 +381,7 @@ __all__ = [
     "prepare_audit_table",
     "rule_short_code",
     "section_title",
-    "severity_by_defect_chart",
+    "severity_donut_chart",
     "severity_totals_caption",
     "short_machine",
     "top_offenders_chart",

@@ -1,4 +1,4 @@
-"""SMT Analytics — RCA Platform (ponto de entrada Streamlit)."""
+"""SMT Analytics — PLATAFORMA ACR (ponto de entrada Streamlit)."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def _database_status() -> tuple[str, str, str]:
 
 def _render_sidebar(active: str) -> None:
     with st.sidebar:
-        render_html('<div class="smt-brand">SMT Analytics</div><div class="smt-brand-sub">RCA Platform</div>'
+        render_html('<div class="smt-brand">SMT Analytics</div><div class="smt-brand-sub">PLATAFORMA ACR</div>'
                     '<hr class="smt-side-hr">')
 
         with st.container(key="nav"):
@@ -72,7 +72,7 @@ def _render_sidebar(active: str) -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="SMT Analytics | RCA Platform",
+        page_title="SMT Analytics | PLATAFORMA ACR",
         page_icon=":material/precision_manufacturing:",
         layout="wide",
         initial_sidebar_state="auto",
