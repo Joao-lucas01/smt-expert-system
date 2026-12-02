@@ -14,6 +14,7 @@ from typing import Any, Optional
 
 import pandas as pd
 
+from config.settings import DEFAULT_PARAM_KEY
 from core.engine import RECORD_COLUMNS, BatchAnalysis, SMTDeterministicEngine
 from core.ingestion import FileSource, IngestionResult, ingest_inspection_datasets, parse_aoi_recipe_xlsx
 from database.connection import session_scope
@@ -31,6 +32,10 @@ __all__ = [
     "PersistedBatch",
     "analyze_inspection_files",
     "delete_batch",
+    "get_audit_log",
+    "get_recipes_table",
+    "list_batches_overview",
+    "list_recipe_jobs",
     "get_process_parameters",
     "import_inspection_batch",
     "import_recipe",
@@ -72,7 +77,7 @@ def get_process_parameters() -> dict[str, float]:
 
 def update_process_parameters(updated_by: str, **values: float) -> dict[str, float]:
     with session_scope() as session:
-        params = ParameterRepository(session).update(updated_by, **values)
+        params = ParameterRepository(session).update(updated_by, DEFAULT_PARAM_KEY, **values)
         AuditRepository(session).log(updated_by, "UPDATE_PARAMETERS", repr(values))
         return {field: float(getattr(params, field)) for field in _PARAM_FIELDS}
 
@@ -228,3 +233,26 @@ def import_recipe(file_source: FileSource, uploaded_by: str, filename: Optional[
         "inserted": inserted,
         "updated": updated,
     }
+
+
+def list_recipe_jobs() -> list[str]:
+    with session_scope() as session:
+        return RecipeRepository(session).list_jobs()
+
+
+def get_recipes_table(job_name: Optional[str] = None) -> pd.DataFrame:
+    with session_scope() as session:
+        return RecipeRepository(session).recipes_frame(job_name)
+
+
+# --------------------------------------------------------------------------- #
+# Auditoria
+# --------------------------------------------------------------------------- #
+def list_batches_overview() -> pd.DataFrame:
+    with session_scope() as session:
+        return BatchRepository(session).batches_overview_frame()
+
+
+def get_audit_log(limit: int = 200) -> pd.DataFrame:
+    with session_scope() as session:
+        return AuditRepository(session).recent_frame(limit)

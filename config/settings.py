@@ -13,9 +13,11 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Localiza o arquivo .env na raiz do projeto com caminho absoluto
+# Localiza o arquivo .env na raiz do projeto com caminho absoluto.
+# override=False: variáveis de ambiente reais (CI, contêiner, Streamlit Cloud)
+# prevalecem sobre o .env local, que só preenche o que estiver ausente.
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(dotenv_path=BASE_DIR / ".env", override=True)
+load_dotenv(dotenv_path=BASE_DIR / ".env", override=False)
 
 
 def get_secret(name: str, default: str = "") -> str:

@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Any, Optional, Union
+from typing import Any, Optional, TypeVar, Union
 
 import pandas as pd
 from sqlalchemy import Select, delete, func, insert, select
@@ -30,6 +30,8 @@ from database.models import (
 )
 
 FilterValue = Union[None, str, Sequence[str]]
+# Tipo genérico de SELECT: preserva o tipo concreto (colunas) ao encadear .where().
+_Stmt = TypeVar("_Stmt", bound=Select)  # type: ignore[type-arg]
 
 
 class DuplicateBatchError(Exception):
@@ -67,14 +69,14 @@ def _as_list(value: FilterValue) -> list[str]:
     return [v for v in value if v]
 
 
-def _apply_in(stmt: Select[Any], column: Any, value: FilterValue) -> Select[Any]:
+def _apply_in(stmt: _Stmt, column: Any, value: FilterValue) -> _Stmt:
     values = _as_list(value)
     if not values:
         return stmt
     return stmt.where(column == values[0]) if len(values) == 1 else stmt.where(column.in_(values))
 
 
-def _apply_batch_filters(stmt: Select[Any], filters: AnalyticsFilter) -> Select[Any]:
+def _apply_batch_filters(stmt: _Stmt, filters: AnalyticsFilter) -> _Stmt:
     if filters.start_date:
         stmt = stmt.where(InspectionBatch.inspected_date >= filters.start_date)
     if filters.end_date:
@@ -83,17 +85,27 @@ def _apply_batch_filters(stmt: Select[Any], filters: AnalyticsFilter) -> Select[
     return _apply_in(stmt, InspectionBatch.job_name, filters.job_name)
 
 
-def _apply_record_filters(stmt: Select[Any], filters: AnalyticsFilter) -> Select[Any]:
+def day_start(day: date) -> datetime:
+    """Primeiro instante do dia (00:00:00.000000)."""
+    return datetime.combine(day, time.min)
+
+
+def day_end_exclusive(day: date) -> datetime:
+    """Limite superior EXCLUSIVO do dia: meia-noite do dia seguinte.
+
+    `inspected_at < day_end_exclusive(d)` inclui todo o dia final até
+    23:59:59.999999 (e qualquer fração abaixo disso), sem depender da
+    precisão de `time.max` no banco.
+    """
+    return day_start(day + timedelta(days=1))
+
+
+def _apply_record_filters(stmt: _Stmt, filters: AnalyticsFilter) -> _Stmt:
     """Filtros de registro. Pressupõe JOIN com `inspection_batches`."""
     if filters.start_date:
-        stmt = stmt.where(
-            DiagnosticRecord.inspected_at >= datetime.combine(filters.start_date, time.min)
-        )
+        stmt = stmt.where(DiagnosticRecord.inspected_at >= day_start(filters.start_date))
     if filters.end_date:
-        stmt = stmt.where(
-            DiagnosticRecord.inspected_at
-            < datetime.combine(filters.end_date + timedelta(days=1), time.min)
-        )
+        stmt = stmt.where(DiagnosticRecord.inspected_at < day_end_exclusive(filters.end_date))
     stmt = _apply_in(stmt, InspectionBatch.line_name, filters.line_name)
     stmt = _apply_in(stmt, InspectionBatch.job_name, filters.job_name)
     stmt = _apply_in(stmt, DiagnosticRecord.culprit_machine, filters.culprit_machine)
@@ -101,7 +113,7 @@ def _apply_record_filters(stmt: Select[Any], filters: AnalyticsFilter) -> Select
     return _apply_in(stmt, DiagnosticRecord.ref_des, filters.ref_des)
 
 
-def _frame(session: Session, stmt: Select[Any]) -> pd.DataFrame:
+def _frame(session: Session, stmt: Select) -> pd.DataFrame:  # type: ignore[type-arg]
     result = session.execute(stmt)
     return pd.DataFrame(result.mappings().all(), columns=list(result.keys()))
 
@@ -221,6 +233,21 @@ class RecipeRepository:
             self.session.scalars(select(BoardRecipe.job_name).distinct().order_by(BoardRecipe.job_name))
         )
 
+    def recipes_frame(self, job_name: Optional[str] = None) -> pd.DataFrame:
+        """Todas as receitas (ou de um job), com o nome do job, para consulta tabular."""
+        stmt = select(
+            BoardRecipe.job_name,
+            BoardRecipe.crd,
+            BoardRecipe.part_name,
+            BoardRecipe.package_type,
+            BoardRecipe.pad_count,
+            BoardRecipe.use_polarity,
+            BoardRecipe.updated_at,
+        ).order_by(BoardRecipe.job_name, BoardRecipe.crd)
+        if job_name:
+            stmt = stmt.where(BoardRecipe.job_name == job_name)
+        return _frame(self.session, stmt)
+
 
 # --------------------------------------------------------------------------- #
 # Lotes de inspeção
@@ -269,6 +296,31 @@ class BatchRepository:
     def delete(self, batch_id: int) -> bool:
         result = self.session.execute(delete(InspectionBatch).where(InspectionBatch.id == batch_id))
         return bool(result.rowcount)  # type: ignore[attr-defined]
+
+    def count(self) -> int:
+        return int(self.session.scalar(select(func.count(InspectionBatch.id))) or 0)
+
+    def batches_overview_frame(self) -> pd.DataFrame:
+        """Todos os lotes persistidos com metadados de importação (auditoria)."""
+        stmt = select(
+            InspectionBatch.id.label("batch_id"),
+            InspectionBatch.batch_code,
+            InspectionBatch.inspected_date,
+            InspectionBatch.line_name,
+            InspectionBatch.job_name,
+            InspectionBatch.shift,
+            InspectionBatch.total_boards,
+            InspectionBatch.total_real_defects,
+            InspectionBatch.false_calls_filtered,
+            InspectionBatch.first_pass_yield_pct,
+            InspectionBatch.defect_ppm,
+            InspectionBatch.imported_by,
+            InspectionBatch.imported_at,
+            InspectionBatch.spi_filename,
+            InspectionBatch.aoi_filename,
+            InspectionBatch.file_hash,
+        ).order_by(InspectionBatch.inspected_date.desc(), InspectionBatch.id.desc())
+        return _frame(self.session, stmt)
 
 
 # --------------------------------------------------------------------------- #
@@ -325,7 +377,7 @@ class AnalyticsRepository:
     def __init__(self, session: Session):
         self.session = session
 
-    def _records_base(self, *columns: Any) -> Select[Any]:
+    def _records_base(self, *columns: Any) -> Select:  # type: ignore[type-arg]
         return select(*columns).select_from(DiagnosticRecord).join(
             InspectionBatch, DiagnosticRecord.batch_id == InspectionBatch.id
         )
@@ -408,6 +460,20 @@ class AnalyticsRepository:
         ).order_by(func.count(DiagnosticRecord.id).desc())
         return _frame(self.session, stmt)
 
+    def cross_counts(self, row_column: str, col_column: str, filters: AnalyticsFilter) -> pd.DataFrame:
+        """Contagem de registros por par de colunas (ex.: defect_type × severity)."""
+        allowed = {"culprit_machine", "ref_des", "defect_type", "severity", "rule_code", "part_name"}
+        if not {row_column, col_column} <= allowed or row_column == col_column:
+            raise ValueError(f"Agrupamento não suportado: {row_column} × {col_column}")
+        first, second = getattr(DiagnosticRecord, row_column), getattr(DiagnosticRecord, col_column)
+        stmt = _apply_record_filters(
+            self._records_base(
+                first.label("row"), second.label("col"), func.count(DiagnosticRecord.id).label("count")
+            ).group_by(first, second),
+            filters,
+        )
+        return _frame(self.session, stmt)
+
     def daily_counts_by(self, column_name: str, filters: AnalyticsFilter) -> pd.DataFrame:
         """Registros por dia (data de `inspected_at`) e por categoria (ex.: severidade)."""
         allowed = {"culprit_machine", "severity", "rule_code", "defect_type"}
@@ -425,6 +491,13 @@ class AnalyticsRepository:
         if not frame.empty:
             frame["date"] = pd.to_datetime(frame["date"]).dt.date
         return frame
+
+    def date_bounds(self) -> tuple[Optional[date], Optional[date]]:
+        """Menor e maior `inspected_date` gravados (None, None se não há lotes)."""
+        row = self.session.execute(
+            select(func.min(InspectionBatch.inspected_date), func.max(InspectionBatch.inspected_date))
+        ).one()
+        return row[0], row[1]
 
     def distinct_values(self, column_name: str) -> list[str]:
         mapping = {
@@ -491,3 +564,11 @@ class AuditRepository:
         return list(
             self.session.scalars(select(AuditLog).order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).limit(limit))
         )
+
+    def recent_frame(self, limit: int = 200) -> pd.DataFrame:
+        stmt = (
+            select(AuditLog.timestamp, AuditLog.username, AuditLog.action, AuditLog.details)
+            .order_by(AuditLog.timestamp.desc(), AuditLog.id.desc())
+            .limit(limit)
+        )
+        return _frame(self.session, stmt)

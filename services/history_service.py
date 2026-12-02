@@ -12,6 +12,7 @@ severidade e a tabela detalhada também respeitam os filtros de registro
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import date
 from typing import Any, Optional
 
 import numpy as np
@@ -21,15 +22,18 @@ from sqlalchemy.orm import Session
 from core.engine import SEVERITY_ORDER, to_display_frame
 from core.statistics import control_limits, first_pass_yield, pareto_table, safe_ppm
 from database.connection import session_scope
-from database.repositories import AnalyticsFilter, AnalyticsRepository
+from database.repositories import AnalyticsFilter, AnalyticsRepository, BatchRepository
 
 __all__ = [
     "AnalyticsFilter",
     "AnalyticsReport",
     "PeriodKPIs",
     "build_analytics_report",
+    "count_batches",
     "get_component_pareto",
+    "get_cross_counts",
     "get_daily_series",
+    "get_date_bounds",
     "get_detail_table",
     "get_filter_options",
     "get_period_kpis",
@@ -191,6 +195,23 @@ def _detail(records: pd.DataFrame, display: bool) -> pd.DataFrame:
     table.insert(1, "Lote", records["batch_code"].to_numpy())
     table.insert(2, "Linha", records["line_name"].to_numpy())
     return table
+
+
+def get_cross_counts(filters: AnalyticsFilter, row_column: str, col_column: str) -> pd.DataFrame:
+    """Contagens cruzadas (colunas row, col, count) respeitando todos os filtros."""
+    with session_scope() as session:
+        return AnalyticsRepository(session).cross_counts(row_column, col_column, filters)
+
+
+def get_date_bounds() -> tuple[Optional[date], Optional[date]]:
+    """Intervalo real de datas de inspeção gravadas (inicializa os filtros de período)."""
+    with session_scope() as session:
+        return AnalyticsRepository(session).date_bounds()
+
+
+def count_batches() -> int:
+    with session_scope() as session:
+        return BatchRepository(session).count()
 
 
 def get_filter_options() -> dict[str, list[str]]:

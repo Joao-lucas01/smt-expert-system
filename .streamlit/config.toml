@@ -1,7 +1,25 @@
 [theme]
-base = "dark"
-primaryColor = "#00C2A8"
-backgroundColor = "#0E1117"
-secondaryBackgroundColor = "#1C1F26"
-textColor = "#FAFAFA"
+base = "light"
+primaryColor = "#0F766E"
+backgroundColor = "#F4F6F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#111827"
 font = "sans serif"
+baseFontSize = 14
+borderColor = "#E2E8F0"
+showWidgetBorder = true
+baseRadius = "6px"
+dataframeHeaderBackgroundColor = "#F1F5F9"
+dataframeHeaderTextColor = "#374151"
+headingFontWeights = [700, 650, 600]
+headingFontSizes = ["1.45rem", "1.15rem", "1rem"]
+
+[theme.sidebar]
+backgroundColor = "#111827"
+secondaryBackgroundColor = "#1F2937"
+textColor = "#F9FAFB"
+primaryColor = "#0F766E"
+borderColor = "#374151"
+
+[client]
+toolbarMode = "minimal"
