@@ -22,7 +22,7 @@ from core.ingestion import ingest_inspection_datasets
 from database.models import STATION_CATEGORIES
 from services import batch_service, history_service, manual_router
 from services.history_service import AnalyticsFilter
-from services.llm_service import TechnicalManualAssistant
+from services.llm_service import LOCAL_MODE_LABEL, AssistantAnswer, TechnicalManualAssistant
 from ui.auth_views import current_user
 from ui.components import (
     SHORT_MACHINE_NAMES,
@@ -65,16 +65,16 @@ def _db_error(exc: Exception) -> None:
 # =========================================================================== #
 # 1. Painel Executivo
 # =========================================================================== #
-_PRESETS = ("Todo o período", "Últimos 7 dias", "Últimos 30 dias")
+_PRESETS = ("Tudo", "7 dias", "30 dias")
 
 
 def _apply_preset(bounds: tuple[date, date]) -> None:
     preset = st.session_state.get("f_preset")
     first, last = bounds
-    if preset == "Todo o período":
+    if preset == "Tudo":
         st.session_state["f_start"], st.session_state["f_end"] = first, last
-    elif preset in ("Últimos 7 dias", "Últimos 30 dias"):
-        days = 7 if preset == "Últimos 7 dias" else 30
+    elif preset in ("7 dias", "30 dias"):
+        days = 7 if preset == "7 dias" else 30
         st.session_state["f_start"] = max(first, last - timedelta(days=days - 1))
         st.session_state["f_end"] = last
     st.session_state["f_preset"] = None
@@ -90,19 +90,24 @@ def _init_period(bounds: tuple[date, date]) -> None:
 def _filter_bar(bounds: tuple[date, date], options: dict[str, list[str]]) -> Optional[AnalyticsFilter]:
     _init_period(bounds)
     with st.container(key="filterbar"):
-        cols = st.columns([1, 1, 1.9, 1.35, 1.1, 0.95], gap="small", vertical_alignment="bottom")
+        cols = st.columns([1, 1, 1.45, 1.55, 1.2, 1.05], gap="small", vertical_alignment="bottom")
         start = cols[0].date_input("Data Inicial", key="f_start", format="DD/MM/YYYY")
         end = cols[1].date_input("Data Final", key="f_end", format="DD/MM/YYYY")
         cols[2].segmented_control(
             "Atalhos", _PRESETS, key="f_preset", on_change=_apply_preset, args=(bounds,),
-            help=f"Relativos à última data gravada ({bounds[1]:%d/%m/%Y}).",
+            help=f"Tudo, ou os últimos 7/30 dias a partir da última data gravada ({bounds[1]:%d/%m/%Y}).",
         )
         machines = cols[3].multiselect(
             "Estação Culpada", options["culprit_machine"], key="f_machine", placeholder="Todas",
             format_func=short_machine,
+            help="Equipamento da linha SMT identificado pelo motor determinístico como origem provável do "
+                 "defeito (ex.: Impressora de Pasta, Pick & Place, Forno de Refusão).",
         )
         severity_options = [s for s in SEVERITY_ORDER if s in options["severity"]] or list(SEVERITY_ORDER)
-        severities = cols[4].multiselect("Severidade", severity_options, key="f_sev", placeholder="Todas")
+        severities = cols[4].multiselect("Severidade", severity_options, key="f_sev", placeholder="Todas",
+            help="Nível de criticidade do defeito (Crítica, Alta, Média ou Baixa), calculado a partir das "
+                 "medições de SPI e do tipo de falha detectada na AOI.",
+        )
         with cols[5].popover("Mais filtros", icon=":material/filter_list:", width="stretch"):
             lines = st.multiselect("Linha", options["line_name"], key="f_line", placeholder="Todas")
             jobs = st.multiselect("Placa (Job)", options["job_name"], key="f_job", placeholder="Todas")
@@ -129,14 +134,15 @@ def render_executive_dashboard() -> None:
         return
 
     if first is None or last is None:
-        empty_state(
-            "Nenhum lote gravado no banco",
-            "Importe os relatórios SPI (SAKI) e AOI (Koh Young) em Ingestão e Diagnóstico, "
-            "confirme a gravação do lote e os indicadores aparecerão aqui.",
-        )
-        if st.button("Ir para Ingestão e Diagnóstico", type="primary", icon=":material/upload_file:"):
-            st.session_state["module"] = "ingestao"
-            st.rerun()
+        with st.container(key="card_empty"):
+            empty_state(
+                "Nenhum lote gravado no banco",
+                "Importe os relatórios SPI (SAKI) e AOI (Koh Young) em Ingestão e Diagnóstico, "
+                "confirme a gravação do lote e os indicadores aparecerão aqui.",
+            )
+            if st.button("Ir para Ingestão e Diagnóstico", type="primary", icon=":material/upload_file:"):
+                st.session_state["module"] = "ingestao"
+                st.rerun()
         return
 
     filters = _filter_bar((first, last), options)
@@ -379,6 +385,11 @@ def _quick_pick(label: str) -> None:
     st.session_state["assist_run"] = True
 
 
+def _new_conversation() -> None:
+    for key in ("assist_messages", "assist_active", "assist_pending", "assist_need_pick"):
+        st.session_state.pop(key, None)
+
+
 def render_assistant_view() -> None:
     page_header("Assistente Técnico", "Consulta ancorada nos manuais cadastrados no PostgreSQL")
     if "manuals_synced" not in st.session_state:
@@ -401,52 +412,99 @@ def render_assistant_view() -> None:
         _render_library(catalog)
 
 
+def _render_message(message: dict[str, Any]) -> None:
+    if message["role"] == "user":
+        with st.chat_message("user", avatar=":material/person:"):
+            st.markdown(message["content"])
+        return
+    with st.chat_message("assistant", avatar=":material/precision_manufacturing:"):
+        # Saída da IA renderizada como Markdown puro (sem HTML).
+        st.markdown(message["content"])
+        if message.get("manual"):
+            st.caption(f"Manual consultado: {message['manual']}")
+        if message.get("local"):
+            st.caption(f"{LOCAL_MODE_LABEL}: {message.get('notice', '')}")
+
+
 def _render_consultation(catalog: list[manual_router.ManualDescriptor]) -> None:
     labels = {m.label: m for m in catalog}
     if st.session_state.get("assist_equipment") not in [AUTO_DETECT, *labels]:
         st.session_state["assist_equipment"] = AUTO_DETECT
+    messages: list[dict[str, Any]] = st.session_state.setdefault("assist_messages", [])
 
     with st.container(key="card_consult"):
-        section_title("Consulta Técnica")
+        head, reset = st.columns([4, 1.1], vertical_alignment="center", gap="small")
+        with head:
+            section_title("Consulta Técnica")
+        reset.button("Nova conversa", key="assist_reset", type="tertiary", icon=":material/add_comment:",
+                     width="stretch", on_click=_new_conversation)
         equipment = st.selectbox("Equipamento", [AUTO_DETECT, *labels], key="assist_equipment")
-        question = st.text_area(
-            "Pergunta técnica", key="assist_question", height=110,
-            placeholder="Ex.: Como calibrar a altura de referência da SAKI 3Si-LD2?",
-        )
         if not GEMINI_API_KEY:
             st.warning("API Gemini OFFLINE: defina GEMINI_API_KEY no ambiente ou em Secrets para habilitar consultas.",
                        icon=":material/warning:")
-        clicked = st.button(
-            "Consultar Base Técnica", type="primary", icon=":material/search:",
-            disabled=not (GEMINI_API_KEY and catalog and question.strip()),
+        chat_box = st.container()
+        prompt = st.chat_input(
+            "Pergunte sobre o equipamento (Enter envia, Shift+Enter quebra linha)",
+            key="assist_input", disabled=not (GEMINI_API_KEY and catalog),
         )
 
-    run = clicked or st.session_state.pop("assist_run", False)
-    if run and question.strip() and GEMINI_API_KEY:
-        if equipment == AUTO_DETECT:
-            selected, reason = manual_router.detect_target_manuals(question, catalog)
-            if not selected:
-                st.session_state["assistant_answer"] = None
-                _render_quick_pick(catalog, reason)
-                return
-            routing = "Roteamento automático: " + reason.removeprefix("Roteamento automático → ")
-        else:
-            selected, routing = [labels[equipment]], "Seleção manual: " + equipment
-        _run_query(selected, question, routing)
+        question = (prompt or "").strip()
+        retry = False
+        if not question and st.session_state.pop("assist_run", False):
+            question, retry = str(st.session_state.pop("assist_pending", "") or ""), True
 
-    answer = st.session_state.get("assistant_answer")
-    if answer:
-        with st.container(key="card_answer"):
-            sources = ", ".join(answer["sources"])
-            served = answer.get("served_by")
-            pages = answer.get("pages") or []
-            page_note = f" | Páginas: {', '.join(str(n) for n in pages)}" if pages else ""
-            st.caption(f"Atendido por: {served} | Manual consultado: {sources}{page_note} | {answer['routing']}"
-                       if served else f"Manual consultado: {sources} | {answer['routing']}")
-            if answer.get("local"):
-                st.info(answer.get("notice", ""), icon=":material/info:")
-            # Saída da IA renderizada como Markdown puro (sem HTML).
-            st.markdown(answer["text"])
+        with chat_box:
+            for message in messages:
+                _render_message(message)
+            if question and GEMINI_API_KEY:
+                _answer_question(question, catalog, labels, equipment, messages, retry)
+            elif not messages:
+                st.caption("Ex.: Como calibrar a altura de referência da SAKI 3Si-LD2? "
+                           "Perguntas seguintes mantêm o equipamento da conversa.")
+            pending = st.session_state.get("assist_need_pick")
+            if pending:
+                _render_quick_pick(catalog, pending)
+
+
+def _answer_question(
+    question: str,
+    catalog: list[manual_router.ManualDescriptor],
+    labels: dict[str, manual_router.ManualDescriptor],
+    equipment: str,
+    messages: list[dict[str, Any]],
+    retry: bool,
+) -> None:
+    """Roteia (com herança do equipamento ativo), consulta o Gemini e acrescenta o turno ao chat."""
+    st.session_state.pop("assist_need_pick", None)
+    user_turn = {"role": "user", "content": question}
+    already_shown = retry and bool(messages) and messages[-1] == user_turn  # reenvio após escolha manual
+    history = [dict(m) for m in (messages[:-1] if already_shown else messages)]
+    if not already_shown:
+        messages.append(user_turn)
+        _render_message(user_turn)
+
+    if equipment == AUTO_DETECT:
+        selected, reason, _ = manual_router.resolve_target_manuals(
+            question, catalog, st.session_state.get("assist_active", [])
+        )
+        if not selected:  # sem máquina na pergunta e sem equipamento ativo: pede seleção
+            st.session_state["assist_pending"] = question
+            st.session_state["assist_need_pick"] = reason
+            return
+    else:
+        selected = [labels[equipment]]
+
+    result = _run_query(selected, question, history)
+    if result is None:
+        messages.pop()
+        return
+    st.session_state["assist_active"] = [m.filename for m in selected]
+    reply = {
+        "role": "assistant", "content": result.text, "manual": ", ".join(m.filename for m in selected),
+        "local": result.local_mode, "notice": result.notice,
+    }
+    messages.append(reply)
+    _render_message(reply)
 
 
 def _render_quick_pick(catalog: list[manual_router.ManualDescriptor], reason: str) -> None:
@@ -461,24 +519,20 @@ def _render_quick_pick(catalog: list[manual_router.ManualDescriptor], reason: st
             )
 
 
-def _run_query(selected: list[manual_router.ManualDescriptor], question: str, routing: str) -> None:
+def _run_query(
+    selected: list[manual_router.ManualDescriptor], question: str, history: list[dict[str, Any]]
+) -> Optional[AssistantAnswer]:
     try:
         with st.spinner("Consultando manuais técnicos..."):
             pdfs = [(m.filename, manual_router.load_manual_bytes(m)) for m in selected]
-            result = TechnicalManualAssistant(api_key=GEMINI_API_KEY).ask(pdfs, question)
+            return TechnicalManualAssistant(api_key=GEMINI_API_KEY).ask(pdfs, question, history)
     except ValueError as exc:
         st.warning(str(exc), icon=":material/warning:")
-        return
     except Exception:
         # Falha inesperada (ex.: manual ilegível): mensagem limpa, sem detalhes técnicos da API.
         st.error("Não foi possível concluir a consulta agora. Tente novamente em instantes.",
                  icon=":material/error:")
-        return
-    st.session_state["assistant_answer"] = {
-        "text": result.text, "sources": [m.filename for m in selected], "routing": routing,
-        "served_by": result.served_by, "local": result.local_mode, "notice": result.notice,
-        "pages": list(result.pages),
-    }
+    return None
 
 
 def _render_library(catalog: list[manual_router.ManualDescriptor]) -> None:

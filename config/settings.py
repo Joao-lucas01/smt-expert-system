@@ -84,7 +84,7 @@ MIN_HEIGHT_UM: float = 80.0               # Altura mínima de depósito de pasta
 DEFAULT_PARAM_KEY: str = "default"
 
 # Configurações do modelo de linguagem (Gemini)
-DEFAULT_GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+DEFAULT_GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 
 def build_model_cascade(primary: str, fallbacks_raw: str) -> tuple[str, ...]:
@@ -99,9 +99,11 @@ def build_model_cascade(primary: str, fallbacks_raw: str) -> tuple[str, ...]:
 
 GEMINI_FALLBACK_MODELS: tuple[str, ...] = build_model_cascade(
     DEFAULT_GEMINI_MODEL,
-    os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-3.8-flash"),
+    os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash,gemini-4-hydrogen"),
 )
 GEMINI_TEMPERATURE: float = 0.1
+# Teto rígido por requisição (o SDK google-genai recebe milissegundos em HttpOptions.timeout).
+GEMINI_REQUEST_TIMEOUT_SECONDS: int = 20
 GEMINI_API_KEY: str = get_secret("GEMINI_API_KEY")
 
 # Catálogo local de manuais técnicos (sincronizado com `technical_manuals`)

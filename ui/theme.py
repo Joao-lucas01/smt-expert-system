@@ -186,24 +186,50 @@ button[data-testid="baseButton-primary"] svg {
 }
 button[kind="primary"]:disabled, button[data-testid="stBaseButton-primary"]:disabled { opacity: 0.55; }
 
+/* Chat do assistente: envio em teal com ícone branco */
+[data-testid="stChatInput"] button, [data-testid="stChatInputSubmitButton"] {
+    background-color: #0F766E !important; color: #FFFFFF !important; border-radius: 6px;
+}
+[data-testid="stChatInput"] button:hover { background-color: #0D645D !important; }
+[data-testid="stChatInput"] button svg, [data-testid="stChatInput"] button span {
+    color: #FFFFFF !important; fill: #FFFFFF !important;
+}
+[data-testid="stChatInput"] button:disabled { opacity: 0.5; }
+[data-testid="stMain"] [data-testid="stChatMessage"] { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; }
+
+/* Filtros: atalhos compactos sem corte */
+.st-key-filterbar [data-testid="stButtonGroup"] button { padding-left: 0.6rem; padding-right: 0.6rem; white-space: nowrap; }
+
 /* Estado vazio */
+.st-key-card_empty .smt-empty { border: 0; padding: 0.25rem 0 0.75rem 0; }
+.st-key-card_empty { padding-bottom: 1.4rem; }
 .smt-empty { border: 1px dashed #CBD5E1; background: #FFFFFF; border-radius: 8px; padding: 1.4rem 1.5rem; }
 .smt-empty-title { font-size: 17px; font-weight: 700; color: #111827; margin-bottom: 0.25rem; }
 .smt-empty-text { font-size: 15px; color: #4B5563; }
 
-/* Login split-screen */
-.st-key-login_shell { max-width: 980px; margin: 0 auto; padding-top: 7vh; }
-.st-key-login_shell [data-testid="stHorizontalBlock"] { gap: 0; align-items: stretch; }
+/* Login split-screen: bloco único centralizado na viewport, metades com a mesma altura */
+[data-testid="stMainBlockContainer"]:has(.st-key-login_shell) { padding-top: 0; padding-bottom: 0; }
+.st-key-login_shell {
+    max-width: 980px; margin: 0 auto; min-height: 100vh;
+    display: flex; flex-direction: column; justify-content: center; align-items: stretch;
+}
+.st-key-login_shell [data-testid="stHorizontalBlock"] {
+    gap: 0; align-items: stretch; border-radius: 16px; overflow: hidden;
+    border: 1px solid #E2E8F0; box-shadow: 0 12px 40px rgba(15, 23, 42, 0.14);
+}
+.st-key-login_shell [data-testid="stColumn"] { display: flex; flex-direction: column; align-self: stretch; }
+.st-key-login_shell [data-testid="stColumn"] > [data-testid="stVerticalBlock"],
+.st-key-login_shell [data-testid="stColumn"] > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"],
+.st-key-login_shell [data-testid="stColumn"] > [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] {
+    flex: 1 1 auto; display: flex; flex-direction: column; height: 100%;
+}
+.st-key-login_art, .st-key-login_form { flex: 1 1 auto; min-height: 480px; border-radius: 0; }
 .st-key-login_art {
     background: linear-gradient(155deg, #111827 0%, #111827 55%, #0B3B37 100%);
-    border-radius: 14px 0 0 14px; padding: 2rem 2rem 1.75rem 2rem; height: 100%; min-height: 470px;
+    padding: 2rem 2rem 1.75rem 2rem; justify-content: center;
 }
 .st-key-login_art p, .st-key-login_art div { color: #E5E7EB; }
-.st-key-login_form {
-    background: #FFFFFF; border: 1px solid #E2E8F0; border-left: 0; border-radius: 0 14px 14px 0;
-    padding: 2.25rem 2rem 1.75rem 2rem; min-height: 470px;
-    box-shadow: 0 8px 30px rgba(15, 23, 42, 0.08);
-}
+.st-key-login_form { background: #FFFFFF; padding: 2rem 2.25rem; justify-content: center; }
 .smt-login-tag { font-size: 13px; font-weight: 700; color: #5EEAD4; letter-spacing: 0.16em; text-transform: uppercase; }
 .smt-login-brand { font-size: 28px; font-weight: 800; color: #F9FAFB; line-height: 1.15; margin-bottom: 0.4rem; }
 .smt-login-art { margin: 0.6rem 0 0.9rem 0; }
@@ -213,8 +239,7 @@ button[kind="primary"]:disabled, button[data-testid="stBaseButton-primary"]:disa
 .smt-login-title { font-size: 24px; font-weight: 700; color: #111827; margin-bottom: 0.2rem; }
 .smt-login-text { font-size: 15px; color: #4B5563; margin-bottom: 1rem; }
 @media (max-width: 760px) {
-    .st-key-login_art { border-radius: 14px 14px 0 0; min-height: 0; }
-    .st-key-login_form { border-radius: 0 0 14px 14px; border-left: 1px solid #E2E8F0; min-height: 0; }
+    .st-key-login_art, .st-key-login_form { min-height: 0; }
 }
 
 /* Mobile: sidebar não ultrapassa a largura útil */

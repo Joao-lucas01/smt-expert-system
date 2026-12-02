@@ -1,27 +1,37 @@
 """Assistente técnico (Gemini) ancorado estritamente nos manuais fornecidos.
 
 Resiliência:
-- Pré-seleção de páginas relevantes via `pypdf` (contexto compacto, menos tokens).
-- Cascata de modelos com 1 nova tentativa curta por modelo em falhas transitórias.
+- Texto completo do manual (`pypdf`) quando cabe na janela do Gemini; só manuais
+  muito grandes passam pela seleção das páginas mais relevantes (pergunta + histórico).
+- Timeout rígido por requisição; cascata de modelos com 1 retry curto (0,8 s) apenas em 503/429.
+  404, 401/403 e timeout avançam imediatamente para o próximo modelo.
+- Extração do PDF em cache (SHA-256): cada manual é parseado uma única vez.
 - Modo de Contingência Local: se a nuvem falhar, devolve os trechos mais
   relevantes extraídos localmente, nunca erros técnicos crus.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import re
 import time
 import unicodedata
-from collections.abc import Sequence
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, Optional, Union
 
 from google import genai
 from google.genai import types
 
-from config.settings import DEFAULT_GEMINI_MODEL, GEMINI_FALLBACK_MODELS, GEMINI_TEMPERATURE
+from config.settings import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_FALLBACK_MODELS,
+    GEMINI_REQUEST_TIMEOUT_SECONDS,
+    GEMINI_TEMPERATURE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,24 +44,36 @@ LOCAL_MODE_NOTICE = (
     "Atendimento realizado localmente devido à instabilidade temporária da API. "
     "Os trechos abaixo foram extraídos diretamente do manual, sem interpretação da IA."
 )
-MAX_CONTEXT_PAGES = 12
+MAX_CONTEXT_PAGES = 18
 MIN_CONTEXT_PAGES = 10
-RETRY_DELAY_SECONDS = 1.0
-_TRANSIENT_MARKERS = (
-    "503", "429", "500", "404", "unavailable", "resource_exhausted", "timeout", "timed out",
-    "deadline", "overloaded", "not_found", "internal",
-)
+FULL_TEXT_CHAR_LIMIT = 60_000    # acima disso, seleciona só as páginas mais relevantes
+CONTEXT_CHAR_BUDGET = 45_000     # teto aproximado do texto enviado quando há seleção
+REQUEST_TIMEOUT_MS = GEMINI_REQUEST_TIMEOUT_SECONDS * 1000  # HttpOptions.timeout é em milissegundos
+PDF_CACHE_SIZE = 8
+HISTORY_TURNS = 6                # mensagens recentes enviadas ao modelo
+HISTORY_CHARS = 1500             # limite por mensagem do histórico
+# Mensagem de conversa: {"role": "user" | "assistant", "content": "..."}.
+ChatTurn = Mapping[str, Any]
+RETRY_DELAY_SECONDS = 0.8
+_RETRYABLE_CODES = (429, 503)
+_RETRYABLE_MARKERS = ("503", "429", "unavailable", "resource_exhausted", "overloaded")
+_TIMEOUT_MARKERS = ("timeout", "timed out", "deadline")
 
 SYSTEM_INSTRUCTION = (
     "Você é um engenheiro sênior especialista em processos de manufatura eletrônica SMT. "
     "Responda à dúvida técnica do operador usando EXCLUSIVAMENTE o conteúdo dos manuais em anexo. "
     "Regras obrigatórias:\n"
     "1. Não use conhecimento externo nem suposições; não invente parâmetros, valores, códigos de erro ou passos.\n"
-    "2. Cite o documento (nome do arquivo) e o número das páginas consultadas (ex.: [Página 12]).\n"
-    "3. Se a resposta não constar nos documentos, responda exatamente: "
-    f"\"{NOT_FOUND_MESSAGE}\" e, se útil, indique qual tipo de manual conteria a informação.\n"
-    "4. Seja direto e prático: procedimento em passos numerados, com alertas de segurança presentes no manual.\n"
-    "5. Responda em português do Brasil."
+    "2. Os manuais podem estar em outro idioma (ex.: inglês): relacione os termos da pergunta aos termos "
+    "equivalentes do manual (ex.: \"alcance\" = \"reach\") e responda sempre em português do Brasil.\n"
+    "3. Use o histórico da conversa apenas para entender a pergunta atual (ex.: \"o robô\" refere-se ao "
+    "equipamento já discutido).\n"
+    "4. Seja direto e objetivo: comece pela resposta; use passos numerados só para procedimentos e inclua "
+    "os alertas de segurança presentes no manual. Cite a página consultada de forma breve (ex.: [Página 12]).\n"
+    "5. Se a resposta não constar nos documentos, responda exatamente: "
+    f"\"{NOT_FOUND_MESSAGE}\" e nada além disso.\n"
+    "6. Nunca acrescente notas, observações, ressalvas ou comentários especulativos no final da resposta, "
+    "nem texto em itálico sobre onde a informação poderia estar."
 )
 
 
@@ -86,8 +108,10 @@ def query_terms(query: str) -> list[str]:
     return list(dict.fromkeys(t for t in tokens if len(t) > 2 and t not in _STOPWORDS))
 
 
-def extract_pages(data: bytes) -> list[str]:
-    """Texto por página (lista vazia se o PDF for ilegível ou escaneado)."""
+_PAGES_CACHE: "OrderedDict[str, tuple[str, ...]]" = OrderedDict()
+
+
+def _parse_pages(data: bytes) -> tuple[str, ...]:
     try:
         from pypdf import PdfReader
 
@@ -98,10 +122,74 @@ def extract_pages(data: bytes) -> list[str]:
                 pages.append((page.extract_text() or "").strip())
             except Exception:  # página corrompida não derruba as demais
                 pages.append("")
-        return pages
+        return tuple(pages)
     except Exception as exc:
         logger.warning("Falha ao extrair texto do PDF: %s", exc)
-        return []
+        return ()
+
+
+def extract_pages(data: bytes) -> list[str]:
+    """Texto por página (lista vazia se o PDF for ilegível ou escaneado).
+
+    Em cache (LRU, chave = SHA-256 dos bytes): o PDF é parseado uma só vez.
+    """
+    key = hashlib.sha256(data).hexdigest()
+    cached = _PAGES_CACHE.get(key)
+    if cached is None:
+        cached = _parse_pages(data)
+        _PAGES_CACHE[key] = cached
+        while len(_PAGES_CACHE) > PDF_CACHE_SIZE:
+            _PAGES_CACHE.popitem(last=False)
+    else:
+        _PAGES_CACHE.move_to_end(key)
+    return list(cached)
+
+
+# Léxico técnico bilíngue PT <-> EN (palavras já normalizadas, sem acentos).
+_LEXICON_GROUPS: tuple[frozenset[str], ...] = tuple(
+    frozenset(g.split())
+    for g in (
+        "alcance reach",
+        "eixo eixos axis axes joint joints",
+        "carga payload load",
+        "peso weight",
+        "velocidade speed",
+        "precisao repetibilidade accuracy repeatability",
+        "tensao voltage",
+        "potencia power",
+        "dimensao dimensoes dimension dimensions",
+        "erro erros falha falhas error errors fault faults alarm alarms",
+        "calibracao calibration",
+        "pasta solda paste solder",
+        "temperatura temperature",
+        "refusao reflow",
+        "especificacao especificacoes specification specifications",
+    )
+)
+_LEXICON: dict[str, frozenset[str]] = {w: g for g in _LEXICON_GROUPS for w in g}
+
+
+def expand_terms(terms: Sequence[str]) -> list[str]:
+    """Termos originais seguidos dos equivalentes PT<->EN do léxico técnico."""
+    expanded = list(terms)
+    for term in terms:
+        expanded.extend(sorted(_LEXICON.get(term, ())))
+    return list(dict.fromkeys(expanded))
+
+
+_SPEC_MARKERS = ("specification", "especificac", "technical data", "dados tecnicos")
+_UNIT_RE = re.compile(r"\d\s?(?:mm|kg|um|\u03bcm|\u00b5m|\u00b0\s?c|v|w|hz|kw|mpa|bar)\b")
+
+
+def spec_bonus(normalized: str) -> float:
+    """Bônus para páginas de especificações técnicas (palavras-chave e densidade de unidades)."""
+    bonus = 15.0 if any(marker in normalized for marker in _SPEC_MARKERS) else 0.0
+    units = len(_UNIT_RE.findall(normalized))
+    if units >= 8:
+        bonus += 10.0
+    elif units >= 3:
+        bonus += 5.0
+    return bonus
 
 
 def score_page(text: str, terms: Sequence[str]) -> float:
@@ -115,7 +203,8 @@ def score_page(text: str, terms: Sequence[str]) -> float:
         counts[word] = counts.get(word, 0) + 1
     distinct = sum(1 for t in terms if t in counts or t in normalized)
     frequency = sum(counts.get(t, 0) for t in terms)
-    return distinct * 10.0 + min(frequency, 50) * 0.5
+    base = distinct * 10.0 + min(frequency, 50) * 0.5
+    return base + spec_bonus(normalized) if distinct else base
 
 
 @dataclass(frozen=True)
@@ -125,12 +214,25 @@ class RankedPage:
     score: float
 
 
-def rank_pages(pages: Sequence[str], query: str, limit: int = MAX_CONTEXT_PAGES) -> list[RankedPage]:
-    """Páginas mais relevantes (score > 0), devolvidas em ordem de página."""
-    terms = query_terms(query)
+def retrieval_terms(query: str) -> list[str]:
+    return expand_terms(query_terms(query))
+
+
+def rank_pages(
+    pages: Sequence[str], query: str, limit: int = MAX_CONTEXT_PAGES, char_budget: int = CONTEXT_CHAR_BUDGET
+) -> list[RankedPage]:
+    """Páginas mais relevantes (score > 0) dentro de `limit` páginas e ~`char_budget` caracteres,
+    devolvidas em ordem de página."""
+    terms = retrieval_terms(query)
     scored = [RankedPage(i, text, score_page(text, terms)) for i, text in enumerate(pages, start=1)]
-    best = sorted((p for p in scored if p.score > 0), key=lambda p: (-p.score, p.number))[:limit]
-    return sorted(best, key=lambda p: p.number)
+    chosen: list[RankedPage] = []
+    used = 0
+    for page in sorted((p for p in scored if p.score > 0), key=lambda p: (-p.score, p.number)):
+        if len(chosen) >= limit or (chosen and used + len(page.text) > char_budget):
+            continue
+        chosen.append(page)
+        used += len(page.text)
+    return sorted(chosen, key=lambda p: p.number)
 
 
 @dataclass(frozen=True)
@@ -156,14 +258,47 @@ class AssistantAnswer:
         return LOCAL_MODE_LABEL if self.local_mode else str(self.model)
 
 
-def is_transient_error(exc: BaseException) -> bool:
+def _recent_turns(history: Optional[Sequence[ChatTurn]]) -> list[ChatTurn]:
+    return [t for t in (history or []) if str(t.get("content", "")).strip()][-HISTORY_TURNS:]
+
+
+def _retrieval_query(user_query: str, history: Optional[Sequence[ChatTurn]]) -> str:
+    """Pergunta + falas recentes do operador (para ranquear páginas em manuais grandes)."""
+    previous = [str(t["content"])[:HISTORY_CHARS] for t in _recent_turns(history) if t.get("role") == "user"]
+    return " ".join([*previous, user_query])
+
+
+def _format_history(history: Optional[Sequence[ChatTurn]]) -> str:
+    lines = []
+    for turn in _recent_turns(history):
+        speaker = "Operador" if turn.get("role") == "user" else "Assistente"
+        lines.append(f"{speaker}: {str(turn['content']).strip()[:HISTORY_CHARS]}")
+    return "\n".join(lines)
+
+
+def _error_code(exc: BaseException) -> Optional[int]:
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    if isinstance(code, int) and code in (429, 500, 503, 404):
-        return True
-    if isinstance(exc, (TimeoutError, ConnectionError)):
+    return code if isinstance(code, int) else None
+
+
+def is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
         return True
     message = f"{type(exc).__name__} {exc}".lower()
-    return any(marker in message for marker in _TRANSIENT_MARKERS)
+    return any(marker in message for marker in _TIMEOUT_MARKERS)
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """Vale 1 retry curto no mesmo modelo? Só 503/429. 404, 401/403 e timeout avançam na cascata."""
+    if is_timeout_error(exc):
+        return False
+    code = _error_code(exc)
+    if code is not None:
+        return code in _RETRYABLE_CODES
+    if isinstance(exc, ConnectionError):
+        return True
+    message = f"{type(exc).__name__} {exc}".lower()
+    return any(marker in message for marker in _RETRYABLE_MARKERS)
 
 
 class TechnicalManualAssistant:
@@ -188,30 +323,52 @@ class TechnicalManualAssistant:
         self.cascade: tuple[str, ...] = tuple(dict.fromkeys([model_name, *fallbacks]))
 
     # ------------------------------------------------------------------ #
-    def prepare_contexts(self, pdf_sources: Sequence[PdfInput], user_query: str) -> list[ManualContext]:
+    def prepare_contexts(
+        self, pdf_sources: Sequence[PdfInput], user_query: str, history: Optional[Sequence[ChatTurn]] = None
+    ) -> list[ManualContext]:
         if not pdf_sources:
             raise ValueError("Nenhum manual selecionado para a consulta.")
         if not user_query.strip():
             raise ValueError("A pergunta técnica está vazia.")
+        retrieval_query = _retrieval_query(user_query, history)
         contexts: list[ManualContext] = []
         for index, source in enumerate(pdf_sources, start=1):
             label, data = _read_pdf(source, index)
             pages = extract_pages(data)
             scanned = not any(pages)
-            ranked = () if scanned else tuple(rank_pages(pages, user_query))
-            if not scanned and len(ranked) < MIN_CONTEXT_PAGES:
-                # Completa com as primeiras páginas com texto para dar contexto ao modelo.
-                have = {p.number for p in ranked}
-                extra = [RankedPage(i, t, 0.0) for i, t in enumerate(pages, start=1) if t and i not in have]
-                ranked = tuple(sorted([*ranked, *extra[: MIN_CONTEXT_PAGES - len(ranked)]], key=lambda p: p.number))
+            if scanned:
+                ranked: tuple[RankedPage, ...] = ()
+            elif sum(len(t) for t in pages) <= FULL_TEXT_CHAR_LIMIT:
+                # Cabe com folga na janela do modelo: texto integral (evita falsos negativos
+                # por idioma ou por tabelas no fim do documento). O score alimenta a contingência local.
+                terms = retrieval_terms(retrieval_query)
+                ranked = tuple(RankedPage(i, t, score_page(t, terms)) for i, t in enumerate(pages, start=1) if t)
+            else:
+                ranked = tuple(rank_pages(pages, retrieval_query))
+                if len(ranked) < MIN_CONTEXT_PAGES:
+                    # Completa com as primeiras páginas com texto para dar contexto ao modelo.
+                    have = {p.number for p in ranked}
+                    used = sum(len(p.text) for p in ranked)
+                    extra: list[RankedPage] = []
+                    for i, t in enumerate(pages, start=1):
+                        if len(ranked) + len(extra) >= MIN_CONTEXT_PAGES or used >= CONTEXT_CHAR_BUDGET:
+                            break
+                        if t and i not in have:
+                            extra.append(RankedPage(i, t, 0.0))
+                            used += len(t)
+                    ranked = tuple(sorted([*ranked, *extra], key=lambda p: p.number))
             contexts.append(ManualContext(label, data, ranked, scanned))
         return contexts
 
-    def build_contents(self, pdf_sources: Sequence[PdfInput], user_query: str) -> list[Any]:
-        return self._contents_from(self.prepare_contexts(pdf_sources, user_query), user_query)
+    def build_contents(
+        self, pdf_sources: Sequence[PdfInput], user_query: str, history: Optional[Sequence[ChatTurn]] = None
+    ) -> list[Any]:
+        return self._contents_from(self.prepare_contexts(pdf_sources, user_query, history), user_query, history)
 
     @staticmethod
-    def _contents_from(contexts: Sequence[ManualContext], user_query: str) -> list[Any]:
+    def _contents_from(
+        contexts: Sequence[ManualContext], user_query: str, history: Optional[Sequence[ChatTurn]] = None
+    ) -> list[Any]:
         contents: list[Any] = []
         for index, ctx in enumerate(contexts, start=1):
             contents.append(f"[Manual {index}: {ctx.label}]")
@@ -220,9 +377,11 @@ class TechnicalManualAssistant:
             else:
                 contents.append("\n\n".join(f"[Página {p.number}]\n{p.text}" for p in ctx.pages))
         labels = "; ".join(c.label for c in contexts)
+        transcript = _format_history(history)
         contents.append(
             f"Manuais disponíveis: {labels}\n\nCite o número das páginas consultadas."
-            f"\n\nPergunta técnica do operador: {user_query.strip()}"
+            + (f"\n\nHistórico recente da conversa:\n{transcript}" if transcript else "")
+            + f"\n\nPergunta técnica do operador: {user_query.strip()}"
         )
         return contents
 
@@ -234,14 +393,17 @@ class TechnicalManualAssistant:
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
                 temperature=self.temperature,
+                http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS),
             ),
         )
         return (getattr(response, "text", None) or "").strip() or NOT_FOUND_MESSAGE
 
-    def ask(self, pdf_sources: Sequence[PdfInput], user_query: str) -> AssistantAnswer:
+    def ask(
+        self, pdf_sources: Sequence[PdfInput], user_query: str, history: Optional[Sequence[ChatTurn]] = None
+    ) -> AssistantAnswer:
         """Consulta com cascata de modelos; nunca propaga falhas da API (cai na contingência local)."""
-        contexts = self.prepare_contexts(pdf_sources, user_query)
-        contents = self._contents_from(contexts, user_query)
+        contexts = self.prepare_contexts(pdf_sources, user_query, history)
+        contents = self._contents_from(contexts, user_query, history)
         sources = tuple(c.label for c in contexts)
         pages = tuple(sorted({p.number for c in contexts for p in c.pages}))
         attempts: list[str] = []
@@ -254,8 +416,8 @@ class TechnicalManualAssistant:
                     transient = is_transient_error(exc)
                     attempts.append(f"{model}: {type(exc).__name__}")
                     logger.warning("Gemini %s falhou (tentativa %d): %s", model, attempt, exc)
-                    # Erros permanentes (chave inválida, requisição rejeitada) não ganham nova
-                    # tentativa, mas ainda avançam na cascata e, por fim, na contingência local.
+                    # Só 503/429 ganham 1 retry curto. 404, 401/403, timeout e demais erros
+                    # avançam direto para o próximo modelo (e, por fim, à contingência local).
                     if not transient:
                         break
                     if attempt == 1 and self.retry_delay > 0:
@@ -274,7 +436,7 @@ class TechnicalManualAssistant:
     def _local_answer(
         contexts: Sequence[ManualContext], user_query: str, attempts: tuple[str, ...]
     ) -> AssistantAnswer:
-        terms = query_terms(user_query)
+        terms = retrieval_terms(user_query)
         parts: list[str] = []
         numbers: set[int] = set()
         for ctx in contexts:

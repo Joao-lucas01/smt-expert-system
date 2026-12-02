@@ -137,3 +137,25 @@ class TestCatalog:
         manual = manual_router.register_manual("a.pdf", PDF, "X", "SPI", "admin")
         assert manual_router.delete_manual(manual.id, "admin")
         assert manual_router.list_manuals() == []
+
+
+class TestResolveWithConversationMemory:
+    def test_explicit_machine_wins_over_active_equipment(self):
+        selected, _, inherited = manual_router.resolve_target_manuals("Como calibrar a SAKI?", CATALOG, ["heller.pdf"])
+        assert selected == [SAKI] and inherited is False
+
+    def test_follow_up_inherits_active_equipment(self):
+        selected, reason, inherited = manual_router.resolve_target_manuals(
+            "e qual o alcance em milímetros do robô?", CATALOG, ["heller.pdf"]
+        )
+        assert selected == [OVEN] and inherited is True
+        assert "Heller" in reason
+
+    def test_no_machine_and_no_active_equipment_asks_for_selection(self):
+        selected, reason, inherited = manual_router.resolve_target_manuals("e o alcance?", CATALOG, [])
+        assert selected == [] and inherited is False
+        assert "manualmente" in reason
+
+    def test_stale_active_filename_is_ignored(self):
+        selected, _, inherited = manual_router.resolve_target_manuals("e o alcance?", CATALOG, ["removido.pdf"])
+        assert selected == [] and inherited is False

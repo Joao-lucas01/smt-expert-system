@@ -192,6 +192,27 @@ def detect_target_manuals(user_query: str, manuals: list) -> tuple[list, str]:
     return [manuals[i] for i in selected_idx], "Roteamento automático → " + "; ".join(reasons)
 
 
+def resolve_target_manuals(
+    user_query: str, manuals: list, active_filenames: Sequence[str] = ()
+) -> tuple[list, str, bool]:
+    """Roteamento com memória de conversa.
+
+    Se a pergunta cita um equipamento, vale a detecção direta. Caso contrário,
+    herda o(s) manual(is) ativo(s) da conversa (`active_filenames`). Só devolve
+    lista vazia quando não há máquina detectada nem equipamento ativo.
+    Retorna (manuais, motivo, herdado).
+    """
+    selected, reason = detect_target_manuals(user_query, manuals)
+    if selected:
+        return selected, reason, False
+    active = set(active_filenames)
+    inherited = [m for m in manuals if getattr(m, "filename", None) in active]
+    if inherited:
+        names = ", ".join(str(getattr(m, "equipment_name", "?")) for m in inherited)
+        return inherited, f"Equipamento da conversa mantido → {names}", True
+    return [], reason, False
+
+
 # --------------------------------------------------------------------------- #
 # Catálogo (banco + disco)
 # --------------------------------------------------------------------------- #

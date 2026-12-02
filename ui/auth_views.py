@@ -152,6 +152,7 @@ def render_account_actions() -> None:
                     st.error("Senha atual incorreta.", icon=":material/warning:")
 
     if st.button("Sair", icon=":material/logout:", width="stretch", key="logout"):
-        for key in ("auth", "module", "batch_preview", "assistant_answer"):
+        for key in ("auth", "module", "batch_preview", "assist_messages", "assist_active",
+                    "assist_pending", "assist_need_pick"):
             st.session_state.pop(key, None)
         st.rerun()

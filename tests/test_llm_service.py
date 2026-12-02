@@ -186,3 +186,167 @@ def test_model_cascade_has_no_duplicates():
     from config.settings import build_model_cascade
 
     assert build_model_cascade("a", "b, a ,c,,b") == ("a", "b", "c")
+
+
+# --------------------------------------------------------------------------- #
+# Texto completo, histórico e prompt
+# --------------------------------------------------------------------------- #
+def _context_text(models) -> str:
+    return "\n".join(c for c in models.calls[0]["contents"] if isinstance(c, str) and "[Página" in c)
+
+
+def test_small_manual_is_sent_in_full_even_without_term_match():
+    pages = [f"Capitulo {i} generico" for i in range(1, 16)] + ["Tabela final: reach 1750 mm"]
+    assistant, models = _assistant()
+    # "alcance" (pt) não existe no manual em inglês: o texto completo evita o falso negativo.
+    assistant.query_manual([("ur20.pdf", make_text_pdf(pages))], "qual o alcance em milimetros?")
+    text = _context_text(models)
+    assert all(f"[Página {i}]" in text for i in range(1, 17))
+    assert "reach 1750 mm" in text
+
+
+def test_large_manual_falls_back_to_relevant_pages(monkeypatch):
+    from services import llm_service
+
+    monkeypatch.setattr(llm_service, "FULL_TEXT_CHAR_LIMIT", 100)
+    pages = [f"Capitulo {i} generico sem relacao" for i in range(1, 30)] + ["Calibracao da altura"]
+    assistant, models = _assistant()
+    assistant.query_manual([("grande.pdf", make_text_pdf(pages))], "calibracao")
+    text = _context_text(models)
+    assert "[Página 30]" in text
+    assert text.count("[Página") == llm_service.MIN_CONTEXT_PAGES  # 1 relevante + completada
+
+
+def test_large_manual_uses_history_to_rank_pages(monkeypatch):
+    from services import llm_service
+
+    monkeypatch.setattr(llm_service, "FULL_TEXT_CHAR_LIMIT", 100)
+    pages = [f"Capitulo {i} generico sem relacao" for i in range(1, 40)] + ["Dados do robo UR20 braco"]
+    history = [{"role": "user", "content": "Fale do braco do UR20"}]
+    assistant, models = _assistant()
+    assistant.ask([("grande.pdf", make_text_pdf(pages))], "e o alcance?", history)
+    assert "[Página 40]" in _context_text(models)
+
+
+def test_history_is_sent_to_model_in_last_content():
+    assistant, models = _assistant()
+    history = [
+        {"role": "user", "content": "Qual o peso do UR20?"},
+        {"role": "assistant", "content": "64 kg."},
+    ]
+    assistant.ask([("manual.pdf", MANUAL)], "e o alcance do robô?", history)
+    last = models.calls[0]["contents"][-1]
+    assert "Operador: Qual o peso do UR20?" in last and "Assistente: 64 kg." in last
+    assert last.endswith("Pergunta técnica do operador: e o alcance do robô?")
+
+
+def test_no_history_block_without_history():
+    assistant, models = _assistant()
+    assistant.ask([("manual.pdf", MANUAL)], "Pergunta")
+    assert "Histórico" not in models.calls[0]["contents"][-1]
+
+
+def test_system_prompt_forbids_speculative_footnotes():
+    assert "Nunca acrescente notas" in SYSTEM_INSTRUCTION
+    assert "itálico" in SYSTEM_INSTRUCTION
+
+
+# --------------------------------------------------------------------------- #
+# Performance: limite de contexto, cache, busca bilíngue, timeout e skip
+# --------------------------------------------------------------------------- #
+def test_context_limits_and_timeout_config():
+    from config import settings
+    from services import llm_service
+
+    assert llm_service.FULL_TEXT_CHAR_LIMIT == 60_000
+    assert llm_service.MAX_CONTEXT_PAGES == 18
+    assert llm_service.CONTEXT_CHAR_BUDGET == 45_000
+    assert llm_service.RETRY_DELAY_SECONDS == 0.8
+    assert settings.GEMINI_REQUEST_TIMEOUT_SECONDS == 20
+    assert llm_service.REQUEST_TIMEOUT_MS == 20_000  # SDK google-genai usa milissegundos
+
+
+def test_request_sends_20s_timeout():
+    assistant, models = _assistant()
+    assistant.query_manual([("manual.pdf", MANUAL)], "calibração")
+    assert models.calls[0]["config"].http_options.timeout == 20_000
+
+
+def test_pdf_extraction_is_cached(monkeypatch):
+    from services import llm_service
+
+    llm_service._PAGES_CACHE.clear()
+    calls = []
+    original = llm_service._parse_pages
+    monkeypatch.setattr(llm_service, "_parse_pages", lambda d: calls.append(1) or original(d))
+    first = llm_service.extract_pages(MANUAL)
+    second = llm_service.extract_pages(bytes(MANUAL))
+    assert first == second and len(calls) == 1
+    second.append("mutacao")  # a cópia devolvida não corrompe o cache
+    assert llm_service.extract_pages(MANUAL) == first
+
+
+def test_expand_terms_is_bilingual():
+    from services.llm_service import expand_terms
+
+    assert {"reach", "payload", "axes", "joint"} <= set(expand_terms(["alcance", "carga", "eixos"]))
+    assert expand_terms(["alcance"])[0] == "alcance"
+
+
+def test_portuguese_question_finds_english_spec_page(monkeypatch):
+    from services import llm_service
+
+    monkeypatch.setattr(llm_service, "FULL_TEXT_CHAR_LIMIT", 100)
+    pages = [f"Chapter {i} generic safety text" for i in range(1, 60)]
+    pages.append("Technical data\nReach 1750 mm Payload 20 kg Weight 64 kg")
+    assistant, models = _assistant()
+    assistant.query_manual([("ur20.pdf", make_text_pdf(pages))], "qual o alcance do robô?")
+    assert "[Página 60]" in _context_text(models)
+
+
+def test_spec_pages_get_bonus():
+    from services.llm_service import score_page
+
+    spec = "Technical data: reach 1750 mm, 20 kg, 24 V, 0.05 mm, 25 mm, 10 kg, 5 kg, 3 mm"
+    plain = "The reach of the arm is discussed in general terms here."
+    assert score_page(spec, ["reach"]) > score_page(plain, ["reach"])
+
+
+def test_rank_pages_respects_page_and_char_budget():
+    from services import llm_service
+
+    pages = ["calibracao " + "x" * 9_000 for _ in range(30)]
+    ranked = llm_service.rank_pages(pages, "calibracao")
+    assert 1 <= len(ranked) <= llm_service.MAX_CONTEXT_PAGES
+    assert sum(len(p.text) for p in ranked) <= llm_service.CONTEXT_CHAR_BUDGET + 9_100
+
+
+@pytest.mark.parametrize("error", [
+    type("NotFound", (Exception,), {"code": 404})("404 NOT_FOUND model"),
+    type("Forbidden", (Exception,), {"code": 403})("403 PERMISSION_DENIED"),
+    type("Unauth", (Exception,), {"code": 401})("401"),
+    TimeoutError("timed out"),
+    type("ReadTimeout", (Exception,), {})("The read operation timed out"),
+])
+def test_skip_to_next_model_without_retry(error):
+    class Failing:
+        def __init__(self):
+            self.calls = []
+
+        def generate_content(self, **kwargs):
+            self.calls.append(kwargs["model"])
+            if kwargs["model"] == "primario":
+                raise error
+            return SimpleNamespace(text="ok")
+
+    models = Failing()
+    answer = _cascade_assistant(models).ask([("manual.pdf", MANUAL)], "calibração")
+    assert models.calls == ["primario", "reserva-1"] and answer.model == "reserva-1"
+
+
+@pytest.mark.parametrize("code", [429, 503])
+def test_retry_only_for_503_and_429(code):
+    exc = type("Err", (Exception,), {"code": code})(str(code))
+    from services.llm_service import is_transient_error
+
+    assert is_transient_error(exc)
