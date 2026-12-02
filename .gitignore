@@ -10,3 +10,6 @@ data/*.pdf
 .ruff_cache/
 .coverage
 data/users.json
+manuals/*.pdf
+*.db
+.streamlit/secrets.toml

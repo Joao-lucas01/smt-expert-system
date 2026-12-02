@@ -1,7 +1,7 @@
 import streamlit as st
 
 from config.settings import GEMINI_API_KEY
-from core.engine import SMTDeterministicEngine
+from database.connection import get_engine
 from ui.auth_views import render_account_sidebar, render_login_view
 from ui.theme import inject_custom_theme
 from ui.views import (
@@ -24,18 +24,19 @@ def _render_sidebar() -> None:
         ia_status = "🟢 Online" if GEMINI_API_KEY else "🔴 Offline"
         st.metric("Assistente de IA", ia_status)
         st.metric("Motor Determinístico", "🟢 Ativo")
+        st.metric("Banco de Dados", "🟢 PostgreSQL" if get_engine().dialect.name == "postgresql" else "🟡 Local")
         if not GEMINI_API_KEY:
             st.caption("⚠️ Configure `GEMINI_API_KEY` no `.env` para habilitar a consulta a manuais.")
 
         st.divider()
         st.markdown("### Navegação")
-        st.caption("📊 **Diagnóstico de Linha** — correlação SPI × AOI e integração com as máquinas.")
-        st.caption("📈 **Histórico** — tendência de defeitos ao longo do tempo.")
-        st.caption("📖 **Consulta a Manuais** — assistente técnico com base em PDFs.")
+        st.caption("📊 **Diagnóstico de Linha** — ETL SPI × AOI, diagnóstico e gravação do lote.")
+        st.caption("📈 **Histórico** — KPIs, tendência e Pareto a partir do banco.")
+        st.caption("📖 **Consulta a Manuais** — assistente técnico com roteamento automático de PDFs.")
         st.caption("🔬 **Arquitetura & Metodologia** — fundamentação técnica do sistema.")
 
         st.divider()
-        st.caption("v1.0 · Motor determinístico + IA contextual")
+        st.caption("v2.0 · PostgreSQL + motor determinístico + IA ancorada")
 
 
 def main() -> None:
@@ -49,6 +50,12 @@ def main() -> None:
     )
     inject_custom_theme()
 
+    try:
+        get_engine()
+    except Exception as exc:
+        st.error(f"Banco de dados indisponível: {exc}")
+        st.stop()
+
     if "auth" not in st.session_state:
         render_login_view()
         return
@@ -60,9 +67,6 @@ def main() -> None:
         "Diagnóstico de Causa Raiz por Correlação Determinística SPI-AOI e Assistência Técnica Contextual"
     )
 
-    # Instancia o motor de inferência determinístico
-    engine = SMTDeterministicEngine()
-
     # Divisão das abas principais
     tab_diagnostics, tab_history, tab_manuals, tab_arch = st.tabs([
         "📊 Diagnóstico de Linha",
@@ -72,10 +76,10 @@ def main() -> None:
     ])
 
     with tab_diagnostics:
-        render_diagnostic_view(engine)
+        render_diagnostic_view()
 
     with tab_history:
-        render_history_view(engine)
+        render_history_view()
 
     with tab_manuals:
         render_manual_assistant_view()

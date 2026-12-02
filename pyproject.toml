@@ -3,7 +3,7 @@ pythonpath = ["."]
 testpaths = ["tests"]
 
 [tool.coverage.run]
-source = ["core", "services", "ui", "config"]
+source = ["core", "database", "services", "ui", "config"]
 
 [tool.coverage.report]
 show_missing = true

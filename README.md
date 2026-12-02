@@ -10,129 +10,116 @@ Sistema desenvolvido para diagnóstico automatizado e rastreamento de defeitos n
 
 Eliminar a análise manual reativa de falhas correlacionando desvios volumétricos/geométricos na impressão de solda (SPI) com os defeitos funcionais e estruturais detectados após o forno de refusão (AOI). O sistema gera diagnósticos determinísticos e reprodutíveis para ajustes imediatos na linha.
 
-## ⚙️ Arquitetura e Funcionamento
+## ⚙️ Arquitetura e Funcionamento (ciclo de Ciência de Dados)
 
-1. **Ingestão de Dados:** Upload dos relatórios brutos de SPI e AOI (CSV), com validação de esquema (colunas obrigatórias) e normalização de tipos.
-2. **Correlação Espacial & Paramétrica:** Mapeamento componente a componente por meio de identificadores de placa (`Panel_Barcode`) e referência de componente (`RefDes`), via junção relacional em memória.
-3. **Mapeamento de Causa Raiz (Motor Determinístico):** Regras fixas e auditáveis que identificam se a falha no AOI (ex.: ponte, tombamento, deslocamento) decorreu de anomalias no SPI (ex.: volume excessivo, insuficiência de pasta) — sem depender de um modelo de IA generativa, garantindo reprodutibilidade e severidade classificada (Crítica/Alta/Média/Baixa).
-4. **Assistência Técnica Contextual:** Chat opcional apoiado por IA generativa (Google Gemini), que analisa manuais técnicos (PDF) inteiramente em memória volátil — sem persistência em disco — e desacoplado da decisão de causa raiz.
-5. **Visualização:** Dashboard Streamlit com métricas operacionais, gráfico de distribuição de causas por equipamento, tabela detalhada e exportação em CSV.
+1. **Coleta (ETL heterogêneo):** relatórios SPI (SAKI 3Si-LD2 ou genérico) e AOI (Koh Young KSmart2 ou genérico) em `.csv` ou `.xlsx`, com mapeamento automático de sinônimos de colunas (`Board_Barcode`→`Panel_Barcode`, `CRD`/`Component`→`RefDes`, `Volume_Pct`→`Volume_Percent`…) e importação da receita de cobertura AOI (`.xlsx` Koh Young).
+2. **Limpeza:** tipagem, descarte de linhas sem chave, proteção contra CSV/Formula Injection, **agregação worst-case por pad** na SPI e **remoção de falsos chamados** (`Judgment = False Call`) na AOI. Cada lote gera um `ETLReport` e um SHA-256 do par SPI+AOI que bloqueia importação duplicada.
+3. **Motor determinístico (causa raiz):** lista de decisão vetorizada com regras rastreáveis `R00`–`R09` (subdeposição, sobredeposição, altura crítica, Missing, Shift, Polarity, Tombstone, Bridge, Insufficient Solder com volume nominal), usando os limites da tabela `process_parameters`.
+4. **Estatística/EDA:** First Pass Yield, NG PPM, False Call PPM, média e desvio padrão do volume SPI, Pareto 80/20 de causas e componentes, limites de controle por lote.
+5. **Persistência:** PostgreSQL (Neon.tech) via SQLAlchemy 2.0 — lotes, diagnósticos, receitas, parâmetros, usuários, manuais e trilha de auditoria.
+6. **Comunicação:** dashboard Streamlit e assistente técnico Gemini que roteia automaticamente a pergunta para o(s) manual(is) do equipamento citado e responde ancorado apenas nesses PDFs (temperatura 0.1).
 
 ## 🛠️ Tecnologias Utilizadas
 
 * **Linguagem:** Python 3.11+
-* **Processamento e Análise de Dados:** Pandas
-* **Interface / Dashboard:** Streamlit
-* **Assistente Contextual (opcional):** Google Gemini API (`google-genai`)
-* **Configuração:** `python-dotenv`
-* **Qualidade:** `pytest` (testes automatizados), `ruff` (lint), `mypy` (checagem de tipos), CI via GitHub Actions
+* **Dados:** Pandas, NumPy, openpyxl
+* **Persistência:** PostgreSQL (Neon) + SQLAlchemy 2.0 + psycopg2
+* **Interface / Dashboard:** Streamlit, Plotly
+* **Assistente Contextual:** Google Gemini API (`google-genai`)
+* **Qualidade:** `pytest`, `ruff`, `mypy`, CI via GitHub Actions
 
 ## 🧩 Arquitetura em Camadas
 
 ```mermaid
 flowchart TD
     subgraph UI["ui/ — Interface Streamlit"]
-        Views["views.py<br/>(4 abas)"]
-        Components["components.py<br/>(métricas, gráficos, tabela)"]
+        Views["views.py"]
+        Components["components.py"]
     end
 
-    subgraph SVC["services/ — Integrações"]
-        Machine["machine_integration.py<br/>(simulação SPI/AOI)"]
-        History["history_service.py<br/>(série temporal)"]
-        LLM["llm_service.py<br/>(TechnicalManualAssistant)"]
+    subgraph SVC["services/ — Casos de uso"]
+        Batch["batch_service.py<br/>(ETL → motor → banco)"]
+        History["history_service.py<br/>(analytics & séries temporais)"]
+        Router["manual_router.py<br/>(catálogo + roteamento)"]
+        LLM["llm_service.py<br/>(Gemini ancorado)"]
+        Auth["auth_service.py"]
     end
 
-    subgraph CORE["core/ — Regras de Negócio"]
-        Ingestion["ingestion.py<br/>(validação + anti CSV-injection)"]
-        Engine["engine.py<br/>(SMTDeterministicEngine)"]
-        Contracts["contracts.py<br/>(dataclasses)"]
+    subgraph CORE["core/ — Regras de negócio puras"]
+        Ingestion["ingestion.py"]
+        Engine["engine.py"]
+        Stats["statistics.py"]
+        Contracts["contracts.py"]
     end
 
-    Settings["config/settings.py"]
+    subgraph DB["database/ — Persistência"]
+        Repos["repositories.py"]
+        Models["models.py"]
+        Conn["connection.py"]
+    end
 
-    Views --> Components
-    Views --> Machine
-    Views --> History
-    Views --> LLM
-    Views --> Engine
-
-    Machine --> Ingestion
-    History --> Engine
-    History --> Machine
-
-    Ingestion --> Contracts
-    Engine --> Contracts
-
-    Ingestion --> Settings
-    Engine --> Settings
-    LLM --> Settings
+    Views --> Batch & History & Router & LLM & Auth
+    Batch --> Ingestion & Engine & Repos
+    History --> Stats & Repos
+    Router --> Repos
+    Auth --> Repos
+    Engine --> Stats & Contracts
+    Repos --> Models
+    Conn --> Models
 ```
 
-A regra é: `ui/` nunca decide causa raiz, `core/` nunca sabe que existe Streamlit, e `services/` isola tudo que um dia vira integração externa real (máquinas, IA, histórico).
+A regra é: `ui/` nunca decide causa raiz, `core/` não conhece Streamlit nem banco, e só `database/` conhece SQL.
 
 ## 📁 Estrutura do Repositório
 
 ```text
-├── app.py                     # Ponto de entrada da aplicação Streamlit
-├── config/
-│   ├── __init__.py
-│   └── settings.py             # Variáveis de ambiente, limites de volume, contratos de colunas
+├── app.py                      # Ponto de entrada Streamlit
+├── config/settings.py          # Segredos (.env / st.secrets), DATABASE_URL, limites, modelo Gemini
 ├── core/
-│   ├── __init__.py
-│   ├── contracts.py             # Dataclasses: SPIDataRecord, AOIDataRecord, DiagnosticResult
-│   ├── engine.py                 # SMTDeterministicEngine: regras de causa raiz e correlação
-│   └── ingestion.py              # Validação, normalização e proteção contra CSV/formula injection
+│   ├── contracts.py            # ETLReport, BatchStatistics, RuleOutcome
+│   ├── ingestion.py            # Adaptadores SPI/AOI/receita, worst-case pad, falsos chamados
+│   ├── engine.py               # SMTDeterministicEngine (regras R00–R09, vetorizado)
+│   └── statistics.py           # FPY, PPM, Pareto 80/20, limites de controle
+├── database/
+│   ├── models.py               # Tabelas ORM
+│   ├── connection.py           # Engine (pool_pre_ping, pool_recycle=300) e sessões
+│   └── repositories.py         # Bulk insert e consultas analíticas filtradas
 ├── services/
-│   ├── __init__.py
-│   ├── machine_integration.py    # Simulação de integração direta com as máquinas SPI/AOI
-│   ├── history_service.py         # Simulação de histórico/tendência de produção
-│   └── llm_service.py             # TechnicalManualAssistant: consulta a manuais via Gemini
-├── ui/
-│   ├── __init__.py
-│   ├── components.py               # Métricas, gráficos e tabela de diagnóstico
-│   └── views.py                     # Abas: diagnóstico, histórico, manuais, metodologia
-├── tests/                      # Suíte de testes automatizados (pytest)
-├── .github/workflows/ci.yml     # Pipeline de CI: lint + type-check + testes
-├── data/                       # Dados brutos de SPI e AOI (ignorados pelo git)
-├── .env.example                # Modelo de variáveis de ambiente (GEMINI_API_KEY)
-├── requirements.txt             # Dependências de execução
-├── requirements-dev.txt          # Dependências de execução + desenvolvimento (testes/lint)
-├── pyproject.toml               # Configuração de pytest, ruff e mypy
-└── README.md
+│   ├── auth_service.py         # Login PBKDF2-HMAC-SHA256 na tabela users
+│   ├── batch_service.py        # Análise e gravação de lotes, parâmetros, receitas
+│   ├── history_service.py      # KPIs do período, séries diárias, Pareto, SPI por lote
+│   ├── manual_router.py        # Catálogo de manuais e roteamento pergunta → PDF
+│   └── llm_service.py          # TechnicalManualAssistant (Gemini)
+├── ui/                         # Interface Streamlit
+├── manuals/                    # PDFs locais sincronizados com o catálogo
+└── tests/                      # Suíte pytest (SQLite em memória)
 ```
 
 ## 🚀 Como Executar
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env   # preencha GEMINI_API_KEY para habilitar o assistente de manuais
+cp .env.example .env   # preencha DATABASE_URL (Neon), GEMINI_API_KEY e as contas-semente
 streamlit run app.py
 ```
+
+As tabelas são criadas automaticamente na primeira conexão. No **Streamlit Community Cloud**, cadastre `DATABASE_URL`, `GEMINI_API_KEY`, `ADMIN_1_NAME`/`ADMIN_1_PASSWORD` (e opcionalmente `GEMINI_MODEL`) em *Settings → Secrets*. Como o disco do Cloud é efêmero, manuais enviados pela interface têm os bytes guardados no banco.
 
 ## ✅ Testes e Qualidade
 
 ```bash
 pip install -r requirements-dev.txt
 
-ruff check .                                # lint
-mypy                                        # checagem de tipos (core/)
-python -m pytest --cov --cov-report=term-missing  # testes + cobertura
+ruff check .
+mypy
+python -m pytest --cov --cov-report=term-missing
 ```
 
-O pipeline de CI (`.github/workflows/ci.yml`) roda essas três etapas a cada push/PR na branch principal.
-
-**Cobertura de testes por camada** (37 testes):
-
-| Camada | Cobertura | Observação |
-|---|---|---|
-| `core/` (motor determinístico, ingestão, contratos) | **100%** | Núcleo de regras de negócio — todas as ramificações de decisão testadas |
-| `services/machine_integration.py` | **100%** | Geração de dados sintéticos |
-| `services/history_service.py` | 90% | |
-| `ui/*` e `services/llm_service.py` | 0% | Interface Streamlit e chamada à API Gemini — exigiriam Streamlit `AppTest` e mocking de API externa; ver [Limitações](#-limitações-e-trabalhos-futuros) |
+Os testes rodam sempre contra SQLite em memória (fixture `autouse` em `tests/conftest.py`), sem tocar o banco de produção. **169 testes**, cobertura de 100% em `core/engine.py`, `core/statistics.py` e `services/llm_service.py` (com cliente Gemini simulado) e acima de 90% nos demais módulos de `core/`, `database/` e `services/`. A interface (`ui/`) ainda não tem testes automatizados.
 
 ## ⚠️ Limitações e Trabalhos Futuros
 
-* **Dados sintéticos:** os fluxos de integração com máquinas e de histórico de produção usam dados gerados artificialmente para fins de demonstração. O sistema ainda não foi validado com relatórios reais de equipamentos de SPI/AOI de uma linha de produção.
-* **Cobertura de testes restrita ao núcleo:** os testes automatizados cobrem 100% da lógica de negócio (`core/`), mas não incluem testes de interface (`ui/`) nem da integração com a API do Gemini (`services/llm_service.py`), que dependem de ferramentas adicionais (Streamlit `AppTest`, mocking de API) fora do escopo atual.
-* **Validação com usuários reais:** o sistema não foi utilizado em campo por um engenheiro de processo de linha SMT; a avaliação até o momento é funcional/técnica, não um estudo de caso operacional.
-* **Integração com máquinas:** o botão de conexão simula, mas não implementa, um conector real (pasta de rede/SFTP ou protocolo SECS/GEM) — ver seção de Metodologia no aplicativo.
+* **Validação com dados de campo:** os adaptadores seguem os layouts SAKI 3Si-LD2 e Koh Young KSmart2 descritos no projeto; variações de exportação de outras versões de firmware podem exigir novos sinônimos de coluna em `core/ingestion.py`.
+* **Interface:** a UI foi apenas adaptada à nova arquitetura; o redesign completo é a próxima etapa.
+* **Integração com máquinas:** a importação ainda é por upload; um conector automático (pasta de rede/SFTP ou SECS/GEM) pode reutilizar `services/batch_service.py` sem alterar o motor.
+* **Migrações de schema:** as tabelas são criadas via `create_all`; mudanças futuras de schema devem adotar Alembic.

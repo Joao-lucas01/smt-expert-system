@@ -99,7 +99,7 @@ _SHORT_MACHINE_NAMES = {
 
 
 def render_history_summary(history_df: pd.DataFrame) -> None:
-    """Renderiza os cards de KPI do histórico de produção simulado."""
+    """Renderiza os cards de KPI do histórico de produção."""
     col1, col2, col3, col4 = st.columns(4)
 
     total_defects = len(history_df)

@@ -7,6 +7,7 @@ import streamlit as st
 from services.auth_service import authenticate, change_password
 
 _VISITOR_USER = {"username": "Visitante", "role": "visitor"}
+_ROLE_LABELS = {"admin": "Administrador", "operator": "Operador", "visitor": "Visitante"}
 
 
 def render_login_view() -> None:
@@ -45,11 +46,11 @@ def render_account_sidebar() -> None:
     if not auth:
         return
 
-    role_label = "Administrador" if auth["role"] == "admin" else "Visitante"
+    role_label = _ROLE_LABELS.get(auth["role"], auth["role"])
     st.markdown(f"👤 **{auth['username']}**")
     st.caption(f"Perfil: {role_label}")
 
-    if auth["role"] == "admin":
+    if auth["role"] in ("admin", "operator"):
         with st.expander("🔑 Alterar senha"):
             with st.form("change_password_form"):
                 current = st.text_input("Senha atual", type="password")

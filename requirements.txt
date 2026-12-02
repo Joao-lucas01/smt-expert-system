@@ -1,5 +1,9 @@
 streamlit
 pandas
+numpy
 plotly
+openpyxl
+sqlalchemy>=2.0
+psycopg2-binary
 google-genai
 python-dotenv
