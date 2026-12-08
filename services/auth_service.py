@@ -3,7 +3,8 @@
 Senhas nunca são guardadas em texto puro: PBKDF2-HMAC-SHA256 com salt
 individual por usuário e comparação em tempo constante. As contas-semente
 vêm de variáveis de ambiente/Secrets (`config.settings.ADMIN_SEED_ACCOUNTS`)
-e só são criadas quando a tabela de usuários está vazia.
+e são sincronizadas de forma idempotente (cria contas faltantes sem nunca
+sobrescrever cadastros existentes).
 """
 
 from __future__ import annotations
@@ -28,9 +29,10 @@ def _hash_password(password: str, salt: bytes) -> str:
 
 
 def _normalize_username(username: str) -> str:
-    """Normaliza para comparação: sem espaços nas pontas, minúsculo e sem
+    """Normaliza para comparação: colapsa espaços, minúsculo e sem
     acentos/diacríticos (ex.: "Nícolas" e "Nicolas" são o mesmo usuário)."""
-    decomposed = unicodedata.normalize("NFKD", username.strip().lower())
+    collapsed = " ".join(str(username).strip().lower().split())
+    decomposed = unicodedata.normalize("NFKD", collapsed)
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
@@ -44,46 +46,56 @@ def _verify(password: str, salt_hex: str, password_hash: str) -> bool:
 
 
 def ensure_bootstrap_admins() -> None:
-    """Cria os administradores-semente se ainda não houver nenhum usuário.
-    Nunca sobrescreve um cadastro existente (preserva trocas de senha)."""
+    """Garante que todas as contas-semente configuradas no ambiente existam no banco.
+    Nunca sobrescreve um cadastro existente (preserva trocas de senha e perfis)."""
+    if not ADMIN_SEED_ACCOUNTS:
+        return
     with session_scope() as session:
         users = UserRepository(session)
-        if users.count() > 0:
-            return
+        created: list[str] = []
         for account in ADMIN_SEED_ACCOUNTS:
-            if not (account.get("name") and account.get("password")):
+            raw_name = str(account.get("name") or "").strip()
+            raw_password = str(account.get("password") or "")
+            if not (raw_name and raw_password):
                 continue
-            normalized = _normalize_username(account["name"])
-            if users.get_by_normalized(normalized) is not None:
+            normalized = _normalize_username(raw_name)
+            if not normalized or users.get_by_normalized(normalized) is not None:
                 continue
-            salt, password_hash = _new_credentials(account["password"])
-            users.add(account["name"].strip(), normalized, "admin", salt, password_hash)
-        AuditRepository(session).log("system", "BOOTSTRAP_ADMINS", "Contas-semente criadas a partir do ambiente.")
+            salt, password_hash = _new_credentials(raw_password)
+            users.add(raw_name, normalized, "admin", salt, password_hash)
+            created.append(raw_name)
+        if created:
+            AuditRepository(session).log(
+                "system",
+                "BOOTSTRAP_ADMINS",
+                f"Contas-semente criadas a partir do ambiente: {', '.join(created)}.",
+            )
 
 
 def create_user(username: str, password: str, role: str = "operator", created_by: Optional[str] = None) -> dict:
     """Cadastra um novo usuário. Levanta ValueError em dados inválidos/duplicados."""
     if role not in USER_ROLES:
         raise ValueError(f"Perfil inválido: {role}. Use um de {USER_ROLES}.")
-    if not username.strip():
+    clean_name = " ".join(username.strip().split())
+    if not clean_name:
         raise ValueError("Nome de usuário obrigatório.")
     if len(password) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"A senha deve ter ao menos {MIN_PASSWORD_LENGTH} caracteres.")
 
-    normalized = _normalize_username(username)
+    normalized = _normalize_username(clean_name)
     with session_scope() as session:
         users = UserRepository(session)
         if users.get_by_normalized(normalized) is not None:
             raise ValueError("Já existe um usuário com este nome.")
         salt, password_hash = _new_credentials(password)
-        user = users.add(username.strip(), normalized, role, salt, password_hash)
+        user = users.add(clean_name, normalized, role, salt, password_hash)
         AuditRepository(session).log(created_by, "CREATE_USER", f"{user.username} ({role})")
         return {"username": user.username, "role": user.role}
 
 
 def authenticate(username: str, password: str) -> Optional[dict]:
     """Verifica usuário e senha. Retorna {"username", "role"} se válido."""
-    if not username or not password:
+    if not username or not username.strip() or not password:
         return None
 
     ensure_bootstrap_admins()
@@ -99,7 +111,7 @@ def authenticate(username: str, password: str) -> Optional[dict]:
 
 def change_password(username: str, current_password: str, new_password: str) -> bool:
     """Troca a senha do próprio usuário, validando a senha atual primeiro."""
-    if len(new_password) < MIN_PASSWORD_LENGTH:
+    if not username or not username.strip() or len(new_password) < MIN_PASSWORD_LENGTH:
         return False
     ensure_bootstrap_admins()
     with session_scope() as session:

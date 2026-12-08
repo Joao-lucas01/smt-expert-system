@@ -30,8 +30,15 @@ MAX_PDF_BYTES = 50 * 1024 * 1024
 _PDF_MAGIC = b"%PDF"
 
 CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "SPI": ("spi", "solder paste inspection", "inspecao de pasta", "inspecao de solda em pasta"),
-    "AOI": ("aoi", "inspecao optica", "automated optical inspection"),
+    "SPI": (
+        "spi", "3d spi", "spi 3d", "solder paste inspection", "solder paste",
+        "inspecao de pasta", "inspecao de pasta de solda", "inspecao de solda em pasta",
+    ),
+    "AOI": (
+        "aoi", "3d aoi", "aoi 3d", "inspecao optica", "inspecao otica",
+        "inspecao optica automatizada", "inspecao otica automatizada",
+        "automated optical inspection",
+    ),
     "STENCIL_PRINTER": (
         "stencil", "estencil", "impressora de pasta", "screen printer", "printer",
         "serigrafia", "rodo", "squeegee",
@@ -48,6 +55,7 @@ KNOWN_MANUFACTURERS: dict[str, str] = {
     "saki": "SAKI",
     "koh young": "Koh Young",
     "kohyoung": "Koh Young",
+    "universal robots": "Universal Robots",
     "yamaha": "Yamaha",
     "fuji": "FUJI",
     "panasonic": "Panasonic",
@@ -67,6 +75,36 @@ KNOWN_MANUFACTURERS: dict[str, str] = {
     "cyberoptics": "CyberOptics",
     "parmi": "PARMI",
 }
+
+# Pistas de modelo/código de manual que identificam o fabricante quando o nome
+# da marca não aparece explicitamente no nome do arquivo ou no cadastro.
+_MODEL_MANUFACTURER_HINTS: dict[str, str] = {
+    "3si": "SAKI",
+    "3si ld2": "SAKI",
+    "bf 3si": "SAKI",
+    "sj00dcm06": "SAKI",
+    "ksmart": "Koh Young",
+    "ksmart2": "Koh Young",
+    "zenith": "Koh Young",
+    "ky8030": "Koh Young",
+    "ky 8030": "Koh Young",
+    "polyscope": "Universal Robots",
+    "ur20": "Universal Robots",
+    "ur16": "Universal Robots",
+    "ur10": "Universal Robots",
+    "ur5": "Universal Robots",
+    "ur3": "Universal Robots",
+}
+
+_GENERIC_FILENAME_TOKENS = frozenset(
+    {
+        "manual", "manuais", "guide", "guia", "user", "users", "operation", "operating",
+        "programming", "program", "programa", "mail", "pdf", "doc", "rev", "ver",
+        "version", "edition", "copy", "final", "data", "system", "software", "error",
+        "errors", "code", "codes", "maintenance", "manutencao", "service", "instruction",
+        "instructions", "reference", "book", "part", "volume", "vol", "eng", "por",
+    }
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -131,15 +169,60 @@ def _contains_term(normalized_query: str, query_tokens: set[str], term: str) -> 
         return False
     if f" {normalized_term} " in f" {normalized_query} ":
         return True
-    # "3Si-LD2" ↔ "3sild2", "Koh Young" ↔ "kohyoung"
-    compact = normalized_term.replace(" ", "")
-    return " " in normalized_term and compact in query_tokens
+    # "3Si-LD2" <-> "3sild2", "Koh Young" <-> "kohyoung" (nos dois sentidos)
+    compact_term = normalized_term.replace(" ", "")
+    if " " in normalized_term and compact_term in query_tokens:
+        return True
+    if len(compact_term) >= 5 and compact_term in normalized_query.replace(" ", ""):
+        return True
+    return False
+
+
+def _extract_embedded_identifiers(text: Optional[str]) -> list[str]:
+    """Extrai fabricantes e códigos de modelo contidos no nome/arquivo do manual
+    (ex.: "SAKI 3Si-LD2" -> ["saki", "3si", "ld2"]; "Koh Young KSmart2" -> ["koh young", "ksmart2"])."""
+    normalized = normalize_text(text)
+    if not normalized:
+        return []
+    tokens = set(normalized.split())
+    found: list[str] = []
+
+    for key, label in KNOWN_MANUFACTURERS.items():
+        if _contains_term(normalized, tokens, key):
+            found.append(key)
+            found.append(label)
+
+    for hint, label in _MODEL_MANUFACTURER_HINTS.items():
+        if _contains_term(normalized, tokens, hint):
+            found.append(hint)
+            found.append(label)
+
+    # Códigos alfanuméricos de modelo (contêm letra e dígito, ex.: 3si, ld2, ksmart2, ur20),
+    # ignorando dimensões/versões genéricas como "3d", "2d", "v1", "04e".
+    for token in normalized.split():
+        if len(token) >= 3 and re.search(r"[a-z]", token) and re.search(r"[0-9]", token):
+            if token not in {"2d", "3d"} and not re.fullmatch(r"v\d+", token):
+                found.append(token)
+
+    return list(dict.fromkeys(found))
 
 
 def _specific_terms(manual: Any) -> list[str]:
-    terms = [getattr(manual, "equipment_name", None), getattr(manual, "manufacturer", None),
-             getattr(manual, "model", None), *_split_aliases(getattr(manual, "aliases", None))]
-    return [t for t in terms if t]
+    equipment_name = getattr(manual, "equipment_name", None)
+    manufacturer = getattr(manual, "manufacturer", None)
+    model = getattr(manual, "model", None)
+    filename = getattr(manual, "filename", None)
+    raw_aliases = _split_aliases(getattr(manual, "aliases", None))
+    # Ignora aliases genéricos que tenham sido salvos automaticamente no passado (ex.: "manual").
+    clean_aliases = [a for a in raw_aliases if normalize_text(a) not in _GENERIC_FILENAME_TOKENS]
+
+    terms: list[str] = [t for t in (equipment_name, manufacturer, model, *clean_aliases) if t]
+    for source_text in (equipment_name, model, filename):
+        terms.extend(_extract_embedded_identifiers(source_text))
+
+    # Se o fabricante está cadastrado (ou inferido), inclui também pistas de modelo da mesma marca
+    # somente se aparecerem no próprio manual; nunca associa modelos de outra máquina.
+    return list(dict.fromkeys(terms))
 
 
 def _category_terms(category: str) -> list[str]:
@@ -153,7 +236,7 @@ def detect_target_manuals(user_query: str, manuals: list) -> tuple[list, str]:
     específico (nome, fabricante, modelo ou alias), outros manuais da mesma
     categoria que só casaram pela palavra-chave genérica da estação são
     descartados (ex.: "AOI Koh Young" não envia o manual da AOI Omron).
-    Retorna (manuais_selecionados, motivo). Lista vazia ⇒ pedir seleção manual.
+    Retorna (manuais_selecionados, motivo). Lista vazia => pedir seleção manual.
     """
     query = normalize_text(user_query)
     if not query:
@@ -240,13 +323,23 @@ def infer_metadata_from_filename(filename: str) -> dict[str, Any]:
     manufacturer = next(
         (label for key, label in KNOWN_MANUFACTURERS.items() if _contains_term(text, tokens, key)), None
     )
-    aliases = sorted({t for t in tokens if len(t) >= 3 and not t.isdigit()})
+    if manufacturer is None:
+        manufacturer = next(
+            (label for key, label in _MODEL_MANUFACTURER_HINTS.items() if _contains_term(text, tokens, key)), None
+        )
+
+    aliases_set = {
+        t for t in tokens
+        if len(t) >= 3 and not t.isdigit() and t not in _GENERIC_FILENAME_TOKENS
+    }
+    if manufacturer:
+        aliases_set.add(normalize_text(manufacturer))
     return {
         "equipment_name": re.sub(r"[_\-]+", " ", stem).strip() or stem,
         "station_category": category,
         "manufacturer": manufacturer,
         "model": None,
-        "aliases": ",".join(aliases),
+        "aliases": ",".join(sorted(aliases_set)),
     }
 
 

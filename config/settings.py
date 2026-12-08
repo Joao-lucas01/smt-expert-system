@@ -115,6 +115,7 @@ MANUALS_DIR.mkdir(parents=True, exist_ok=True)
 ADMIN_SEED_ACCOUNTS: list[dict[str, str]] = [
     {"name": get_secret("ADMIN_1_NAME"), "password": get_secret("ADMIN_1_PASSWORD")},
     {"name": get_secret("ADMIN_2_NAME"), "password": get_secret("ADMIN_2_PASSWORD")},
+    {"name": get_secret("ADMIN_3_NAME"), "password": get_secret("ADMIN_3_PASSWORD")},
 ]
 
 # Contratos de colunas obrigatórias (após mapeamento de sinônimos)

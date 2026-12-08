@@ -2,7 +2,8 @@
 
 Resiliência:
 - Texto completo do manual (`pypdf`) quando cabe na janela do Gemini; só manuais
-  muito grandes passam pela seleção das páginas mais relevantes (pergunta + histórico).
+  muito grandes passam pela seleção das páginas mais relevantes (pergunta + histórico),
+  com expansão bilíngue PT<->EN, ponderação IDF, páginas de índice e páginas adjacentes.
 - Timeout rígido por requisição; cascata de modelos com 1 retry curto (0,8 s) apenas em 503/429.
   404, 401/403 e timeout avançam imediatamente para o próximo modelo.
 - Extração do PDF em cache (SHA-256): cada manual é parseado uma única vez.
@@ -15,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import math
 import re
 import time
 import unicodedata
@@ -65,7 +67,8 @@ SYSTEM_INSTRUCTION = (
     "Regras obrigatórias:\n"
     "1. Não use conhecimento externo nem suposições; não invente parâmetros, valores, códigos de erro ou passos.\n"
     "2. Os manuais podem estar em outro idioma (ex.: inglês): relacione os termos da pergunta aos termos "
-    "equivalentes do manual (ex.: \"alcance\" = \"reach\") e responda sempre em português do Brasil.\n"
+    "equivalentes do manual (ex.: \"alcance\" = \"reach\", \"programa/receita\" = \"program/inspection data/recipe\", "
+    "\"criar\" = \"create/new/wizard\") e responda sempre em português do Brasil.\n"
     "3. Use o histórico da conversa apenas para entender a pergunta atual (ex.: \"o robô\" refere-se ao "
     "equipamento já discutido).\n"
     "4. Seja direto e objetivo: comece pela resposta; use passos numerados só para procedimentos e inclua "
@@ -99,7 +102,7 @@ def normalize_text(text: str) -> str:
 
 _STOPWORDS = frozenset(
     "a o as os um uma de da do das dos em na no nas nos para por com sem e ou que como qual quais "
-    "se ao aos e eh ser sao foi the of to and is in on for".split()
+    "se ao aos e eh ser sao foi fazer faz faco sobre manual manuais the of to and is in on for".split()
 )
 
 
@@ -159,11 +162,30 @@ _LEXICON_GROUPS: tuple[frozenset[str], ...] = tuple(
         "potencia power",
         "dimensao dimensoes dimension dimensions",
         "erro erros falha falhas error errors fault faults alarm alarms",
-        "calibracao calibration",
+        "calibracao calibrar calibration calibrate",
         "pasta solda paste solder",
         "temperatura temperature",
-        "refusao reflow",
+        "refusao refluxo reflow",
         "especificacao especificacoes specification specifications",
+        # Programação e operação de SPI (SAKI) e AOI (Koh Young)
+        "programa programas programar programacao receita receitas program programs programming recipe recipes job jobs library",
+        "criar cria criacao novo nova gerar cadastrar cadastro create creating creation new make making wizard setup register",
+        "inspecao inspecionar verificacao verificar inspection inspect inspectiondata verify verification",
+        "placa placas painel paineis pcb board boards panel panels",
+        "componente componentes peca pecas component components part parts package",
+        "pad pads ilha ilhas terminal terminais pad pads land lands pin pins lead leads",
+        "gerber cad bom coordenadas arquivo arquivos importar importacao gerber cad bom coordinate coordinates file files import importing",
+        "fiducial fiduciais marca marcas alinhamento alinhar fiducial fiducials mark marks alignment align",
+        "iluminacao luz camera lente foco imagem lighting light illumination camera lens focus image",
+        "limite limites limiar limiares tolerancia tolerancias parametro parametros limit limits threshold thresholds tolerance tolerances parameter parameters setting settings",
+        "volume altura area deslocamento offset volume height area offset shift",
+        "defeito defeitos falso falsos chamado chamados positivo positivos ponte curto ausente polaridade defect defects false call calls bridge bridging missing polarity tombstone",
+        "configurar configuracao ajuste ajustar ensinar ensino configure configuration setup adjust adjustment teach teaching",
+        "manutencao limpeza limpar preventiva maintenance clean cleaning preventive",
+        "passo passos procedimento instrucao instrucoes step steps procedure instruction instructions workflow",
+        "estencil stencil impressora rodo stencil printer squeegee",
+        "bico bicos alimentador feeder nozzle nozzles feeder feeders",
+        "iniciar ligar desligar parar emergencia reset start stop emergency reset",
     )
 )
 _LEXICON: dict[str, frozenset[str]] = {w: g for g in _LEXICON_GROUPS for w in g}
@@ -178,6 +200,15 @@ def expand_terms(terms: Sequence[str]) -> list[str]:
 
 
 _SPEC_MARKERS = ("specification", "especificac", "technical data", "dados tecnicos")
+_SPEC_QUERY_HINTS = frozenset(
+    (
+        "alcance", "reach", "carga", "payload", "peso", "weight", "velocidade", "speed",
+        "precisao", "repetibilidade", "accuracy", "repeatability", "tensao", "voltage",
+        "potencia", "power", "dimensao", "dimensoes", "dimension", "dimensions",
+        "especificacao", "especificacoes", "specification", "specifications", "temperatura", "temperature",
+    )
+)
+_TOC_MARKERS = ("table of contents", "contents", "indice", "sumario")
 _UNIT_RE = re.compile(r"\d\s?(?:mm|kg|um|\u03bcm|\u00b5m|\u00b0\s?c|v|w|hz|kw|mpa|bar)\b")
 
 
@@ -218,21 +249,124 @@ def retrieval_terms(query: str) -> list[str]:
     return expand_terms(query_terms(query))
 
 
+def _is_toc_page(normalized: str, page_number: int) -> bool:
+    if page_number > 15 or not normalized:
+        return False
+    return any(marker in normalized for marker in _TOC_MARKERS) or normalized.count("....") >= 3
+
+
 def rank_pages(
     pages: Sequence[str], query: str, limit: int = MAX_CONTEXT_PAGES, char_budget: int = CONTEXT_CHAR_BUDGET
 ) -> list[RankedPage]:
     """Páginas mais relevantes (score > 0) dentro de `limit` páginas e ~`char_budget` caracteres,
-    devolvidas em ordem de página."""
-    terms = retrieval_terms(query)
-    scored = [RankedPage(i, text, score_page(text, terms)) for i, text in enumerate(pages, start=1)]
-    chosen: list[RankedPage] = []
-    used = 0
-    for page in sorted((p for p in scored if p.score > 0), key=lambda p: (-p.score, p.number)):
-        if len(chosen) >= limit or (chosen and used + len(page.text) > char_budget):
+    devolvidas em ordem de página.
+
+    Em manuais grandes, pondera os termos por especificidade (IDF) para evitar que o nome
+    da máquina (ex.: "spi" em um manual de SPI) ofusque termos de intenção (ex.: "create",
+    "program", "wizard"), inclui páginas de índice iniciais e expande a página seguinte
+    dos melhores trechos para não cortar procedimentos passo a passo ao meio.
+    """
+    raw_terms = query_terms(query)
+    terms = expand_terms(raw_terms)
+    if not pages or not terms:
+        return []
+
+    normalized_pages = [normalize_text(text) for text in pages]
+    page_counts: list[dict[str, int]] = []
+    doc_freq: dict[str, int] = {t: 0 for t in terms}
+
+    for normalized in normalized_pages:
+        counts: dict[str, int] = {}
+        if normalized:
+            for word in re.findall(r"[a-z0-9]+", normalized):
+                counts[word] = counts.get(word, 0) + 1
+            for t in terms:
+                if t in counts or t in normalized:
+                    doc_freq[t] += 1
+        page_counts.append(counts)
+
+    total_pages = max(len(pages), 1)
+    use_idf = total_pages >= 15
+    wants_spec = any(t in _SPEC_QUERY_HINTS for t in terms)
+
+    # Peso IDF: termos raros valem mais; termos presentes em >60% das páginas valem pouco.
+    weights: dict[str, float] = {}
+    for t in terms:
+        if not use_idf:
+            weights[t] = 1.0
+        else:
+            df = doc_freq[t]
+            ratio = df / total_pages
+            idf = math.log((total_pages + 1.0) / (df + 1.0)) + 0.5
+            weights[t] = idf * (0.25 if ratio > 0.6 else 1.0)
+
+    scored: list[RankedPage] = []
+    for i, (text, normalized, counts) in enumerate(zip(pages, normalized_pages, page_counts), start=1):
+        if not text:
+            scored.append(RankedPage(i, text, 0.0))
             continue
-        chosen.append(page)
-        used += len(page.text)
-    return sorted(chosen, key=lambda p: p.number)
+        matched_weight = 0.0
+        freq_score = 0.0
+        matched_any = False
+        for t in terms:
+            c = counts.get(t, 0)
+            present = c > 0 or (t in normalized)
+            if present:
+                matched_any = True
+                w = weights[t]
+                matched_weight += 10.0 * w
+                freq_score += min(c or 1, 10) * 0.5 * w
+        score = matched_weight + min(freq_score, 25.0)
+        if matched_any and wants_spec:
+            score += spec_bonus(normalized)
+        scored.append(RankedPage(i, text, score))
+
+    chosen_by_num: dict[int, RankedPage] = {}
+    used = 0
+
+    def _try_add(rp: RankedPage) -> bool:
+        nonlocal used
+        if rp.number in chosen_by_num or not rp.text:
+            return False
+        if len(chosen_by_num) >= limit:
+            return False
+        if chosen_by_num and used + len(rp.text) > char_budget:
+            return False
+        chosen_by_num[rp.number] = rp
+        used += len(rp.text)
+        return True
+
+    positive = sorted((p for p in scored if p.score > 0), key=lambda p: (-p.score, p.number))
+    if not positive:
+        return []
+
+    # 1) Em manuais extensos, reserva até 2 páginas de Índice (Table of Contents) para visão estrutural.
+    if total_pages > limit:
+        toc_added = 0
+        for idx_zero, normalized in enumerate(normalized_pages[:15]):
+            if toc_added >= 2:
+                break
+            if _is_toc_page(normalized, idx_zero + 1):
+                rp = scored[idx_zero]
+                if rp.text:
+                    toc_rp = rp if rp.score > 0 else RankedPage(rp.number, rp.text, 0.1)
+                    if _try_add(toc_rp):
+                        toc_added += 1
+
+    # 2) Seleciona primeiro as páginas mais relevantes. Em manuais extensos, expande
+    # também a página seguinte (p+1) dos 3 melhores trechos para não cortar procedimentos ao meio.
+    top_for_neighbors = set(p.number for p in positive[:3]) if total_pages > limit else set()
+    for page in positive:
+        _try_add(page)
+        if page.number in top_for_neighbors and page.number < total_pages:
+            nxt = scored[page.number]  # índice 0-based == page.number
+            if nxt.text:
+                nxt_rp = nxt if nxt.score > 0 else RankedPage(nxt.number, nxt.text, round(page.score * 0.15, 2))
+                _try_add(nxt_rp)
+        if len(chosen_by_num) >= limit:
+            break
+
+    return sorted(chosen_by_num.values(), key=lambda p: p.number)
 
 
 @dataclass(frozen=True)
@@ -263,9 +397,11 @@ def _recent_turns(history: Optional[Sequence[ChatTurn]]) -> list[ChatTurn]:
 
 
 def _retrieval_query(user_query: str, history: Optional[Sequence[ChatTurn]]) -> str:
-    """Pergunta + falas recentes do operador (para ranquear páginas em manuais grandes)."""
+    """Pergunta atual + última fala do operador quando a pergunta atual for curta/elíptica."""
     previous = [str(t["content"])[:HISTORY_CHARS] for t in _recent_turns(history) if t.get("role") == "user"]
-    return " ".join([*previous, user_query])
+    if previous and len(query_terms(user_query)) <= 2:
+        return f"{previous[-1]} {user_query}"
+    return user_query
 
 
 def _format_history(history: Optional[Sequence[ChatTurn]]) -> str:
@@ -464,8 +600,13 @@ def _excerpt(text: str, terms: Sequence[str], width: int = 900) -> str:
     if len(flat) <= width:
         return flat
     normalized = normalize_text(flat)
-    # normalize_text pode alterar o comprimento (NFKD); usa a posição apenas se compatível.
-    positions = [normalized.find(t) for t in terms if normalized.find(t) >= 0] if len(normalized) == len(flat) else []
-    start = max(min(positions) - width // 4, 0) if positions else 0
+    positions = [normalized.find(t) for t in terms if normalized.find(t) >= 0]
+    if positions:
+        raw_pos = min(positions)
+        if len(normalized) != len(flat) and len(normalized) > 0:
+            raw_pos = int(raw_pos * len(flat) / len(normalized))
+        start = max(raw_pos - width // 4, 0)
+    else:
+        start = 0
     snippet = flat[start : start + width].strip()
     return ("..." if start else "") + snippet + ("..." if start + width < len(flat) else "")
